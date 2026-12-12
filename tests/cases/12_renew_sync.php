@@ -60,7 +60,7 @@ function renew($years, $extra = [])
     return IR\ok_epp_RenewDomain(params(['regperiod' => $years] + $extra), 'example.in');
 }
 
-test('renew: early renewal, answer lost, a Sync, then the retry: one renew at the registry', function () {
+test('renew: lost answer, retried before the sync: one renew at the registry', function () {
     $w = day(20);
     $r = renewSetup($w, $w);
     $r->failures['renew:domain'] = ['dropAfter' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
@@ -68,25 +68,37 @@ test('renew: early renewal, answer lost, a Sync, then the retry: one renew at th
     eq(plusYears($w, 1), registryExpiry($r), 'the renew was carried out');
     $rows = moduleRows('renew');
     eq(1, count($rows));
-    eq(['pending', $w, 1, plusYears($w, 1)], [$rows[0]['state'], $rows[0]['cur_exp_date'], (int) $rows[0]['years'], $rows[0]['target_exp_date']]);
+    eq(['pending', $w, 1, 1, $w, plusYears($w, 1)], [$rows[0]['state'], $rows[0]['cur_exp_date'], (int) $rows[0]['years'],
+        (int) $rows[0]['period'], $rows[0]['whmcs_exp_date'], $rows[0]['target_exp_date']]);
 
-    // The daily Sync finds the registry a year ahead: our renew, so the registry date.
-    eq(['active' => true, 'expirydate' => plusYears($w, 1)], sync());
-    whmcsExpiry(plusYears($w, 1)); // WHMCS stores it
+    // The domain page does not settle anything (the admin opens it to retry).
+    inregistry_GetDomainInformation(params());
+    eq('pending', moduleRows('renew')[0]['state']);
 
-    // The admin retries: same curExpDate, the registry refuses it, the target is there: success.
+    // The admin retries the same renewal: same curExpDate, refused, target reached: success.
     eq(['success' => true], renew(1));
     eq(plusYears($w, 1), registryExpiry($r), 'still one year');
-    eq(2, count($r->commandsFor('renew:domain')));
-    $xml = $r->commandsFor('renew:domain');
-    eq($w, xp($xml[1]['xml'])->query('//domain:curExpDate')->item(0)->textContent, 'retry reused curExpDate');
+    $sent = $r->commandsFor('renew:domain');
+    eq(2, count($sent));
+    eq($w, xp($sent[1]['xml'])->query('//domain:curExpDate')->item(0)->textContent, 'retry reused curExpDate');
     eq('done', moduleRows('renew')[0]['state']);
     contains(plusYears($w, 1), logged('RenewDomain-alreadyDone'));
-
-    // WHMCS added a year on that success; the next Sync puts it back to the registry date.
-    whmcsExpiry(plusYears($w, 2));
+    whmcsExpiry(plusYears($w, 1)); // WHMCS adds the year on success
     eq(['active' => true, 'expirydate' => plusYears($w, 1)], sync());
-    contains('later than the registry expiry', logged('Sync-registryBehind'));
+});
+
+test('renew: lost answer settled by the sync; next year the paid renewal reaches the registry', function () {
+    $r = renewSetup('2027-01-10', '2027-01-10');
+    $r->failures['renew:domain'] = ['dropAfter' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
+    ok(isset(renew(1)['error']));
+    // The sync sees the target at the registry: the row is done, WHMCS gets the date.
+    eq(['active' => true, 'expirydate' => '2028-01-10'], sync());
+    eq('done', moduleRows('renew')[0]['state']);
+    whmcsExpiry('2028-01-10');
+    // The admin closes the queue item without a retry. A year later the customer pays again.
+    eq(['success' => true], renew(1));
+    eq('2029-01-10', registryExpiry($r), 'the paid year reached the registry');
+    eq('2028-01-10', xp(lastCommand($r, 'renew:domain'))->query('//domain:curExpDate')->item(0)->textContent);
 });
 
 test('renew: retried twice after lost answers, the registry renews once', function () {
@@ -102,17 +114,73 @@ test('renew: retried twice after lost answers, the registry renews once', functi
     eq('done', moduleRows('renew')[0]['state']);
 });
 
-test('renew: a renew that never reached the registry is sent again with the same curExpDate', function () {
+test('renew: a pending row is reused only for the same renewal (same years, same WHMCS date)', function () {
+    // Never reached the registry; the same renewal again resends it unchanged.
     $r = renewSetup('2027-01-10', '2027-01-10');
     $r->failures['renew:domain'] = ['drop' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
     ok(isset(renew(2)['error']));
-    eq('2027-01-10', registryExpiry($r));
-    eq(['success' => true], renew(1), 'the retry keeps the recorded 2 years');
+    eq(['success' => true], renew(2));
     eq('2029-01-10', registryExpiry($r));
     foreach ($r->commandsFor('renew:domain') as $c) {
         eq('2027-01-10', xp($c['xml'])->query('//domain:curExpDate')->item(0)->textContent);
         eq('2', xp($c['xml'])->query('//domain:period')->item(0)->textContent);
     }
+
+    // Another number of years: the old row is settled (abandoned, the registry did not
+    // move) and the current call's period is sent.
+    $r = renewSetup('2027-01-10', '2027-01-10');
+    $r->failures['renew:domain'] = ['drop' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
+    ok(isset(renew(2)['error']));
+    eq(['success' => true], renew(1));
+    eq('2028-01-10', registryExpiry($r));
+    eq('1', xp(lastCommand($r, 'renew:domain'))->query('//domain:period')->item(0)->textContent);
+    $rows = moduleRows('renew');
+    eq(['abandoned', 'done'], [$rows[count($rows) - 2]['state'], end($rows)['state']]);
+
+    // Another WHMCS date: settled as done when the registry reached its target.
+    $r = renewSetup('2027-01-10', '2027-01-10');
+    $r->failures['renew:domain'] = ['dropAfter' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
+    ok(isset(renew(1)['error']));
+    whmcsExpiry('2028-01-10'); // moved by hand
+    eq(['success' => true], renew(1));
+    eq('2029-01-10', registryExpiry($r), 'a new renewal, sent from the registry date');
+    $rows = moduleRows('renew');
+    eq(['done', 'done'], [$rows[count($rows) - 2]['state'], end($rows)['state']]);
+});
+
+test('renew: a definite refusal fails the row; a later renewal never sends its years', function () {
+    $r = renewSetup('2027-01-10', '2027-01-10');
+    $r->failures['renew:domain'] = ['code' => 2105, 'msg' => 'Object is not eligible for renewal', 'times' => 1];
+    eq(['error' => 'Object is not eligible for renewal (EPP 2105)'], renew(3));
+    eq('failed', moduleRows('renew')[0]['state']);
+    eq(['success' => true], renew(1));
+    eq('1', xp(lastCommand($r, 'renew:domain'))->query('//domain:period')->item(0)->textContent, 'never the 3 years of the refused call');
+    eq('2028-01-10', registryExpiry($r));
+
+    // 2400 and 2500-2502 are not definite: the row stays pending (same renewal resends it).
+    foreach ([2400, 2500, 2501, 2502] as $code) {
+        $r = renewSetup('2027-01-10', '2027-01-10');
+        $r->failures['renew:domain'] = ['code' => $code, 'msg' => 'Command failed', 'times' => 1];
+        ok(isset(renew(1)['error']));
+        $rows = moduleRows('renew');
+        eq('pending', end($rows)['state'], "EPP {$code}");
+        eq(['success' => true], renew(1));
+        eq('2028-01-10', registryExpiry($r), "EPP {$code}");
+    }
+
+    // A pending row whose registry date moved elsewhere: closed, the next attempt starts fresh.
+    $r = renewSetup('2027-01-10', '2027-01-10');
+    $r->failures['renew:domain'] = ['drop' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
+    renew(1);
+    $r->domains['example.in']['exDate'] = strtotime('2030-01-10 10:00:00 UTC');
+    $res = renew(1);
+    contains('Parameter value policy error', $res['error']);
+    contains('closed', $res['error']);
+    $rows = moduleRows('renew');
+    eq('closed', end($rows)['state']);
+    whmcsExpiry('2030-01-10');
+    eq(['success' => true], renew(1));
+    eq('2031-01-10', registryExpiry($r));
 });
 
 test('renew: two legitimate consecutive renewals are both carried out', function () {
@@ -123,6 +191,7 @@ test('renew: two legitimate consecutive renewals are both carried out', function
     eq('2029-01-10', registryExpiry($r));
     eq(['done', 'done'], array_column(moduleRows('renew'), 'state'));
     eq(['2027-01-10', '2028-01-10'], array_column(moduleRows('renew'), 'cur_exp_date'));
+    eq(['2028-01-10', '2029-01-10'], array_column(moduleRows('renew'), 'target_exp_date'));
 });
 
 test('renew: late payment after the grace sends nothing for the year the registry already renewed', function () {
@@ -132,6 +201,7 @@ test('renew: late payment after the grace sends nothing for the year the registr
     eq(['success' => true], renew(1));
     eq([], $r->commandsFor('renew:domain'));
     contains(plusYears($w, 1), logged('RenewDomain-alreadyRenewed'));
+    eq(plusYears($w, 1), moduleRows('renew')[0]['target_exp_date']);
     whmcsExpiry(plusYears($w, 1));
     eq(['active' => true, 'expirydate' => plusYears($w, 1)], sync());
 
@@ -139,6 +209,22 @@ test('renew: late payment after the grace sends nothing for the year the registr
     $r = renewSetup(plusYears($w, 1), $w);
     eq(['success' => true], renew(2));
     eq(plusYears($w, 2), registryExpiry($r));
+});
+
+test('renew: two unpaid auto-renewals and one paid year: WHMCS ends one year on, the sync keeps it there', function () {
+    foreach ([-400, -100] as $offset) { // W+1y past (realistic) and in the future
+        $w = day($offset);
+        $r = renewSetup(plusYears($w, 2), $w);
+        eq(['success' => true], renew(1));
+        eq([], $r->commandsFor('renew:domain'), 'the registry has the year');
+        $rows = moduleRows('renew');
+        eq(plusYears($w, 1), end($rows)['target_exp_date'], 'target W + period, not R');
+        whmcsExpiry(plusYears($w, 1));
+        $res = sync();
+        eq(plusYears($w, 1), $res['expirydate'], "W{$offset}: never the unpaid second year");
+        eq(plusYears($w, 1) < day(0), !empty($res['expired']));
+        eq(plusYears($w, 1), inregistry_GetDomainInformation(params())->values['ExpiryDate']->toDateString());
+    }
 });
 
 test('renew: a registry date half a year past WHMCS is not a paid year', function () {
@@ -150,27 +236,17 @@ test('renew: a registry date half a year past WHMCS is not a paid year', functio
     eq('2028-07-02', registryExpiry($r));
 });
 
-test('renew: a refusal with the registry unchanged keeps the attempt; a registry date that moved closes it', function () {
+test('renew: a registry that renews despite an old curExpDate raises a loud Module Log error', function () {
     $r = renewSetup('2027-01-10', '2027-01-10');
-    $r->failures['renew:domain'] = ['code' => 2105, 'msg' => 'Object is not eligible for renewal', 'times' => 1];
-    eq(['error' => 'Object is not eligible for renewal (EPP 2105)'], renew(1));
-    eq('pending', moduleRows('renew')[0]['state']);
-    eq(['success' => true], renew(1));
-    eq('2028-01-10', registryExpiry($r));
-
-    // A pending attempt from 2027-01-10 while the registry has moved to 2030-01-10.
-    $r = renewSetup('2027-01-10', '2027-01-10');
-    $r->failures['renew:domain'] = ['drop' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
+    $r->failures['renew:domain'] = ['dropAfter' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
+    ok(isset(renew(1)['error']));
+    $r->ignoreCurExpDate = true; // RFC 5731 3.2.3 not applied
     renew(1);
-    $r->domains['example.in']['exDate'] = strtotime('2030-01-10 10:00:00 UTC');
-    $res = renew(1);
-    contains('Parameter value policy error', $res['error']);
-    contains('closed', $res['error']);
-    $last = moduleRows('renew');
-    eq('closed', end($last)['state']);
-    whmcsExpiry('2030-01-10');
-    eq(['success' => true], renew(1), 'the next attempt starts from the registry date');
-    eq('2031-01-10', registryExpiry($r));
+    eq('2029-01-10', registryExpiry($r));
+    $alarm = logged('RenewDomain-DOUBLE-RENEWAL');
+    contains('ERROR', $alarm);
+    contains('2029-01-10', $alarm);
+    contains('2028-01-10', $alarm);
 });
 
 test('renew: the module table is created on first use; when it cannot be, nothing is sent', function () {
@@ -182,16 +258,29 @@ test('renew: the module table is created on first use; when it cannot be, nothin
 
     eq(['success' => true], renew(1));
     $columns = [];
+    $unique = [];
     foreach (\WHMCS\Database\Capsule::$schemas['mod_inregistry'] as $call) {
-        if (isset($call[1][0]) && is_string($call[1][0])) {
+        if ($call[0] === 'unique') {
+            $unique[] = $call[1][0];
+        } elseif (isset($call[1][0]) && is_string($call[1][0])) {
             $columns[] = $call[1][0];
         }
     }
-    foreach (['id', 'kind', 'domainid', 'domain', 'cur_exp_date', 'years', 'target_exp_date', 'state', 'created_at', 'updated_at'] as $column) {
+    foreach (['id', 'kind', 'domainid', 'domain', 'cur_exp_date', 'years', 'period', 'whmcs_exp_date', 'target_exp_date', 'state', 'lock_key', 'created_at', 'updated_at'] as $column) {
         ok(in_array($column, $columns, true), "column {$column}");
     }
+    eq(['lock_key'], $unique);
     eq(123, (int) moduleRows('renew')[0]['domainid']);
     eq('example.in', moduleRows('renew')[0]['domain']);
+
+    // Created by Sync and by the domain page as well.
+    \WHMCS\Database\Capsule::$schemas = [];
+    \WHMCS\Database\Capsule::$tables = [];
+    sync();
+    ok(isset(\WHMCS\Database\Capsule::$schemas['mod_inregistry']), 'sync');
+    \WHMCS\Database\Capsule::$schemas = [];
+    inregistry_GetDomainInformation(params());
+    ok(isset(\WHMCS\Database\Capsule::$schemas['mod_inregistry']), 'domain page');
 });
 
 test('renew: autoRenewPeriod with the WHMCS date unknown goes through the record too', function () {
@@ -246,7 +335,9 @@ test('sync: transferredAway only on definite evidence', function () {
     // Another sponsor named in domain:info.
     $r = registryWithDomain(['clID' => 'OTHERREG']);
     eq(['transferredAway' => true], sync());
-    eq(['example.in'], array_column(moduleRows('away'), 'domain'));
+    eq(['example.in'], array_column(array_values(array_filter(moduleRows('away'), function ($row) {
+        return $row['state'] === 'flagged';
+    })), 'domain'));
 
     // 2201 "not authorized to access domain object" and the name exists.
     $r = registryWithDomain(['clID' => 'OTHERREG']);
@@ -273,10 +364,10 @@ test('sync: transferredAway only on definite evidence', function () {
     eq(['active' => true, 'expirydate' => '2099-03-05'], sync(['clid' => ' REGISTRAR1 ']));
 });
 
-test('sync: more than 3 domains transferred away within 24 hours stops the flagging', function () {
+test('sync: more than 3 domains transferred away within 24 hours trips a latch until the settings are saved', function () {
     $r = new FakeRegistry();
     $r->addContact('CON1');
-    for ($i = 1; $i <= 5; $i++) {
+    for ($i = 1; $i <= 6; $i++) {
         $r->addDomain("d{$i}.in", ['clID' => 'OTHERREG']);
     }
     fake($r);
@@ -286,17 +377,49 @@ test('sync: more than 3 domains transferred away within 24 hours stops the flagg
     for ($i = 1; $i <= 3; $i++) {
         eq(['transferredAway' => true], $one($i), "d{$i}");
     }
+    eq(['transferredAway' => true], $one(2), 'a domain already counted, latch not tripped');
     $GLOBALS['__modulelog'] = [];
     $res = $one(4);
     contains('check the Client ID setting', $res['error']);
-    ok(!isset($res['transferredAway']));
+    contains('save the registrar settings', $res['error']);
     contains('check the Client ID setting', logged('Sync-transferredAway-blocked'));
-    eq(['transferredAway' => true], $one(2), 'a domain already counted is still reported');
-    eq(3, count(moduleRows('away')));
 
-    // A day later the window has moved on.
+    // Tripped: it stays so, for every domain, also a day later.
     foreach (\WHMCS\Database\Capsule::$tables['mod_inregistry'] as $i => $row) {
-        \WHMCS\Database\Capsule::$tables['mod_inregistry'][$i]['created_at'] = gmdate('Y-m-d H:i:s', time() - 86401);
+        \WHMCS\Database\Capsule::$tables['mod_inregistry'][$i]['created_at'] = gmdate('Y-m-d H:i:s', time() - 3 * 86400);
     }
-    eq(['transferredAway' => true], $one(4));
+    ok(isset($one(5)['error']), 'latched after 24 hours');
+    ok(isset($one(2)['error']), 'latched for a counted domain too');
+    eq(1, count(moduleRows('breaker')));
+    eq(3, count(moduleRows('away')), 'three slots, unique keys');
+
+    // Saving the registrar settings (after checking the Client ID) resets it.
+    inregistry_config_validate(['clid' => 'REGISTRAR1', 'pw' => 'secret12', 'local_cert' => Certs::path('cert'), 'local_pk' => Certs::path('key'), 'cafile' => '', 'identityprefix' => 'AB12']);
+    eq(0, count(moduleRows('breaker')));
+    eq(['transferredAway' => true], $one(5));
+    eq(['transferredAway' => true], $one(6));
+});
+
+test('sync: the breaker trips once even when two requests race for the last slot', function () {
+    $r = new FakeRegistry();
+    for ($i = 1; $i <= 5; $i++) {
+        $r->addDomain("d{$i}.in", ['clID' => 'OTHERREG']);
+    }
+    fake($r);
+    for ($i = 1; $i <= 3; $i++) {
+        IR\ok_epp_SyncDomain(params(['domainid' => 900 + $i, 'domainname' => "d{$i}.in"]), "d{$i}.in");
+    }
+    // Two requests that both found no free slot insert the latch: the UNIQUE key keeps one,
+    // the second insert is no error.
+    eq(true, IR\ModuleTable::insertOnce([], 'd4.in', ['kind' => 'breaker', 'state' => 'tripped', 'lock_key' => 'breaker']));
+    eq(false, IR\ModuleTable::insertOnce([], 'd5.in', ['kind' => 'breaker', 'state' => 'tripped', 'lock_key' => 'breaker']));
+    eq(1, count(moduleRows('breaker')));
+    contains('check the Client ID setting', IR\ok_epp_SyncDomain(params(['domainid' => 905, 'domainname' => 'd5.in']), 'd5.in')['error']);
+
+    // A slot is claimed by one conditional UPDATE: the second request finds it taken.
+    IR\TransfersAway::reset();
+    eq(['transferredAway' => true], IR\ok_epp_SyncDomain(params(['domainid' => 901, 'domainname' => 'd1.in']), 'd1.in'));
+    $since = gmdate('Y-m-d H:i:s', time() - 86400);
+    eq(0, \WHMCS\Database\Capsule::table('mod_inregistry')->where('lock_key', 'away-1')->where('created_at', '<', $since)->update(['domain' => 'd2.in']));
+    eq(3, count(moduleRows('away')), 'slot rows are created once');
 });

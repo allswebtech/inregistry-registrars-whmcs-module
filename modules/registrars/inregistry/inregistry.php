@@ -120,6 +120,12 @@ function inregistry_config_validate($params)
         throw new \WHMCS\Exception\Module\InvalidConfiguration($con->error);
     }
     $con->logout();
+    // Saved after a successful login: the transferred-away check may report again.
+    try {
+        \AllsWeb\InRegistry\TransfersAway::reset();
+    } catch (\Throwable $e) {
+        \AllsWeb\InRegistry\ok_epp_modulelog('config', $e->getMessage(), 'config-reset');
+    }
 }
 
 /**

@@ -203,12 +203,31 @@ namespace WHMCS\Database {
             if (!isset(Capsule::$schemas[$this->name]) && strpos($this->name, 'mod_') === 0) {
                 throw new \RuntimeException("Table {$this->name} does not exist");
             }
+            // UNIQUE keys declared with $table->unique('column') (NULL never conflicts, as in MySQL).
+            foreach (Capsule::$schemas[$this->name] ?? [] as $call) {
+                if ($call[0] === 'unique' && isset($values[$call[1][0]]) && $values[$call[1][0]] !== null) {
+                    foreach (Capsule::$tables[$this->name] ?? [] as $row) {
+                        if (($row[$call[1][0]] ?? null) === $values[$call[1][0]]) {
+                            throw new \RuntimeException("SQLSTATE[23000]: Duplicate entry '{$values[$call[1][0]]}' for key '{$call[1][0]}'");
+                        }
+                    }
+                }
+            }
             $id = 1;
             foreach (Capsule::$tables[$this->name] ?? [] as $row) {
                 $id = max($id, (int) ($row['id'] ?? 0) + 1);
             }
             Capsule::$tables[$this->name][] = array_merge(['id' => $id], $values);
             return $id;
+        }
+
+        public function delete()
+        {
+            $rows = $this->rows();
+            foreach (array_keys($rows) as $i) {
+                unset(Capsule::$tables[$this->name][$i]);
+            }
+            return count($rows);
         }
 
         public function update(array $values)

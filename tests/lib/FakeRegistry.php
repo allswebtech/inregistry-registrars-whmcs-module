@@ -48,6 +48,8 @@ class FakeRegistry
      * 3.1.2: no authInfo) or '2201' (EPP Technical Operations Guide #20007).
      */
     public $foreignInfo = 'limited';
+    /** true: renew ignores curExpDate (a registry that does not apply RFC 5731 3.2.3) */
+    public $ignoreCurExpDate = false;
     /** command keys deliberately NOT validated against the XSDs (each use says why) */
     public $schemaExempt = [];
 
@@ -483,7 +485,7 @@ class FakeRegistry
             return $this->error(2303, 'Object does not exist');
         }
         $d = $this->domains[$name];
-        if ($this->t($xp, 'domain:curExpDate', $obj) !== gmdate('Y-m-d', $d['exDate'])) {
+        if (!$this->ignoreCurExpDate && $this->t($xp, 'domain:curExpDate', $obj) !== gmdate('Y-m-d', $d['exDate'])) {
             return $this->error(2306, 'Parameter value policy error', 'curExpDate mismatch');
         }
         $period = (int) $this->t($xp, 'domain:period', $obj);
