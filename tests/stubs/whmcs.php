@@ -57,6 +57,13 @@ namespace WHMCS\Database {
         public static $schemas = [];
         /** set to an exception to make the next schema()->create() fail */
         public static $failCreate = null;
+        /**
+         * 'index' or 'unique': like Illuminate (CREATE TABLE, then one ALTER per index),
+         * the table is created and the first such index ALTER fails, with every index after it.
+         */
+        public static $failAlter = null;
+        /** called at the start of create(): a parallel request creating the table */
+        public static $beforeCreate = null;
 
         public static function table($name)
         {
@@ -66,6 +73,38 @@ namespace WHMCS\Database {
         public static function schema()
         {
             return new CapsuleSchema();
+        }
+
+        public static function connection()
+        {
+            return new CapsuleConnection();
+        }
+    }
+
+    class CapsuleConnection
+    {
+        /** Only SHOW INDEX FROM `table`, answered from the blueprint calls. */
+        public function select($sql, array $bindings = [])
+        {
+            if (!preg_match('/^SHOW INDEX FROM `(\w+)`$/', trim($sql), $m)) {
+                throw new \InvalidArgumentException("stub cannot run: {$sql}");
+            }
+            if (!isset(Capsule::$schemas[$m[1]])) {
+                throw new \RuntimeException("SQLSTATE[42S02]: Base table or view not found: 1146 Table '{$m[1]}' doesn't exist");
+            }
+            $rows = [];
+            foreach (Capsule::$schemas[$m[1]] as $call) {
+                if (!in_array($call[0], ['increments', 'unique', 'index'], true)) {
+                    continue;
+                }
+                $columns = (array) $call[1][0];
+                $key = $call[0] === 'increments' ? 'PRIMARY' : $m[1] . '_' . implode('_', $columns) . '_' . $call[0];
+                foreach (array_values($columns) as $i => $column) {
+                    $rows[] = (object) ['Table' => $m[1], 'Non_unique' => $call[0] === 'index' ? 1 : 0, 'Key_name' => $key,
+                        'Seq_in_index' => $i + 1, 'Column_name' => $column];
+                }
+            }
+            return $rows;
         }
     }
 
@@ -78,18 +117,40 @@ namespace WHMCS\Database {
 
         public function create($name, callable $fn)
         {
+            if (Capsule::$beforeCreate !== null) {
+                $hook = Capsule::$beforeCreate;
+                Capsule::$beforeCreate = null;
+                $hook();
+            }
             if (Capsule::$failCreate !== null) {
                 $e = Capsule::$failCreate;
                 Capsule::$failCreate = null;
                 throw $e;
             }
             if (isset(Capsule::$schemas[$name])) {
-                throw new \RuntimeException("Table {$name} already exists");
+                throw new \RuntimeException("SQLSTATE[42S01]: Base table or view already exists: 1050 Table '{$name}' already exists");
             }
             $blueprint = new CapsuleBlueprint();
             $fn($blueprint);
-            Capsule::$schemas[$name] = $blueprint->calls;
+            $calls = $blueprint->calls;
+            $failed = false;
+            if (Capsule::$failAlter !== null) {
+                $kept = [];
+                foreach ($calls as $call) {
+                    if (in_array($call[0], ['unique', 'index'], true) && ($failed || $call[0] === Capsule::$failAlter)) {
+                        $failed = true;
+                        continue;
+                    }
+                    $kept[] = $call;
+                }
+                $calls = $kept;
+                Capsule::$failAlter = null;
+            }
+            Capsule::$schemas[$name] = $calls;
             Capsule::$tables[$name] = Capsule::$tables[$name] ?? [];
+            if ($failed) {
+                throw new \RuntimeException('SQLSTATE[42000]: Syntax error or access violation: 1071 Specified key was too long; max key length is 767 bytes');
+            }
         }
     }
 

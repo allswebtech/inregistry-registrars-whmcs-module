@@ -268,7 +268,12 @@ the first time the module renews a domain, syncs a domain or shows a domain page
 holds the renewals (`kind` = `renew`), the three slots of domains reported as transferred
 away within 24 hours (`kind` = `away`) and the breaker's latch (`kind` = `breaker`). The module never
 changes WHMCS's own tables except the status of a domain whose transfer you cancel with
-the *Cancel Domain Transfer* button. If the table cannot be created, a renewal sends
+the *Cancel Domain Transfer* button. Its UNIQUE key on `lock_key` is created first, and the
+`domain` column is sized so that both indexes fit the 767-byte key limit of older
+`ROW_FORMAT=COMPACT` tables with utf8mb4 (tested on MariaDB 10.6 and MySQL 5.7). If the
+database refuses an index, the call that created the table reports the error. Without the
+UNIQUE key the sync never reports `transferredAway`: it answers an error that gives the SQL
+to add the key, and writes an `ERROR` line to the Module Log. If the table cannot be created, a renewal sends
 nothing and reports the error. You can drop the table after a rollback to 1.x, which does
 not use it.
 

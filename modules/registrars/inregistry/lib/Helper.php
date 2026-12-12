@@ -486,7 +486,7 @@ final class ModuleTable
                     $table->increments('id');
                     $table->string('kind', 16); // renew | away | breaker
                     $table->unsignedInteger('domainid')->default(0);
-                    $table->string('domain', 255);
+                    $table->string('domain', 191); // 191 x 4 bytes (utf8mb4) fits the 767-byte key prefix of ROW_FORMAT=COMPACT
                     $table->date('cur_exp_date')->nullable();     // renew: curExpDate sent
                     $table->unsignedTinyInteger('years')->default(0);  // renew: years sent
                     $table->unsignedTinyInteger('period')->default(0); // renew: years WHMCS asked for
@@ -496,17 +496,41 @@ final class ModuleTable
                     $table->string('lock_key', 64)->nullable();   // away slots and the breaker latch
                     $table->dateTime('created_at');
                     $table->dateTime('updated_at');
-                    $table->index(['domain', 'kind']);
+                    // UNIQUE first: Capsule adds each index in its own ALTER and stops at the first that fails.
                     $table->unique('lock_key');
+                    $table->index(['domain', 'kind']);
                 });
             } catch (\Throwable $e) {
-                if (!$schema->hasTable(self::NAME)) { // created by a parallel request: fine
+                // Only a table a parallel request created in between is fine; a failed index is not.
+                $exists = (string) $e->getCode() === '42S01' || preg_match('/\b42S01\b|\b1050\b|already exists/i', $e->getMessage());
+                if (!$exists || !$schema->hasTable(self::NAME)) {
                     throw $e;
                 }
             }
         } catch (\Throwable $e) {
             throw new EppException('Could not create the module table ' . self::NAME . ' in the WHMCS database (' . $e->getMessage() . '). Nothing was sent to the registry.');
         }
+    }
+
+    /** True when the table has its UNIQUE key on lock_key alone (the breaker depends on it). */
+    public static function hasLockKeyUnique()
+    {
+        try {
+            $rows = \WHMCS\Database\Capsule::connection()->select('SHOW INDEX FROM `' . self::NAME . '`');
+        } catch (\Throwable $e) {
+            return false;
+        }
+        $keys = [];
+        foreach ($rows as $row) {
+            $row = (array) $row;
+            $keys[(string) $row['Key_name']][] = [(string) $row['Column_name'], (int) $row['Non_unique']];
+        }
+        foreach ($keys as $columns) {
+            if (count($columns) === 1 && $columns[0][0] === 'lock_key' && $columns[0][1] === 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static function exists()
@@ -667,6 +691,14 @@ final class TransfersAway
     {
         ModuleTable::ensure();
         $domain = strtolower((string) $domainName);
+        if (!ModuleTable::hasLockKeyUnique()) {
+            $message = 'Not marked as transferred away: the module table ' . ModuleTable::NAME . ' has no UNIQUE key on lock_key, which the'
+                . ' transferred-away check needs (the database refused to add it when the table was created). Add it in the WHMCS database:'
+                . " DELETE FROM `mod_inregistry` WHERE kind IN ('breaker', 'away'); ALTER TABLE `mod_inregistry` ADD UNIQUE"
+                . ' `mod_inregistry_lock_key_unique` (`lock_key`);';
+            ok_epp_modulelog($domainName, 'ERROR: ' . $message, 'Sync-transferredAway-noUniqueKey');
+            throw new EppException($message);
+        }
         if (self::latched()) {
             return false;
         }

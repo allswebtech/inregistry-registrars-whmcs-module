@@ -424,6 +424,136 @@ test('sync: the breaker trips once even when two requests race for the last slot
     eq(3, count(moduleRows('away')), 'slot rows are created once');
 });
 
+test('renew: a retry the registry refuses with the generic 2400 settles when the target is there', function () {
+    $w = day(20);
+    $r = renewSetup($w, $w);
+    $r->failures['renew:domain'] = ['dropAfter' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
+    ok(isset(renew(1)['error']));
+    // EPP Technical Operations Guide #20016 / #31096: 2400 for an abnormal request.
+    $r->staleCurExpDate = [2400, 'Command failed', 'cannot complete operation'];
+    eq(['success' => true], renew(1), 'retry of a carried-out renewal');
+    eq('done', moduleRows('renew')[0]['state']);
+    eq(plusYears($w, 1), registryExpiry($r));
+
+    // 2400 while the registry is still at curExpDate: kept pending, resent unchanged.
+    $r = renewSetup('2027-01-10', '2027-01-10');
+    $r->failures['renew:domain'] = ['code' => 2400, 'msg' => 'Command failed', 'times' => 1];
+    ok(isset(renew(1)['error']));
+    $rows = moduleRows('renew');
+    eq('pending', end($rows)['state']);
+    eq(['success' => true], renew(1));
+    eq('2028-01-10', registryExpiry($r));
+
+    // 2400 with the registry somewhere else: closed.
+    $r = renewSetup('2027-01-10', '2027-01-10');
+    $r->failures['renew:domain'] = ['drop' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
+    renew(1);
+    $r->domains['example.in']['exDate'] = strtotime('2030-01-10 10:00:00 UTC');
+    $r->staleCurExpDate = [2400, 'Command failed', ''];
+    contains('closed', renew(1)['error']);
+});
+
+test('renew: the stale-curExpDate answer measured on OT&E (2004, no reason) settles a carried-out retry', function () {
+    $r = renewSetup('2027-01-10', '2027-01-10');
+    eq([2004, 'Parameter value range error', ''], $r->staleCurExpDate);
+    $r->failures['renew:domain'] = ['dropAfter' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
+    renew(1);
+    eq(['success' => true], renew(1));
+    contains('Parameter value range error (EPP 2004)', logged('RenewDomain-alreadyDone'));
+});
+
+function indexRows()
+{
+    return \WHMCS\Database\Capsule::connection()->select('SHOW INDEX FROM `mod_inregistry`');
+}
+
+test('table: lengths fit ROW_FORMAT=COMPACT, and the UNIQUE key is added before the other index', function () {
+    IR\ModuleTable::ensure();
+    $calls = \WHMCS\Database\Capsule::$schemas['mod_inregistry'];
+    $lengths = [];
+    $order = [];
+    foreach ($calls as $call) {
+        if ($call[0] === 'string') {
+            $lengths[$call[1][0]] = $call[1][1];
+        }
+        if (in_array($call[0], ['unique', 'index'], true)) {
+            $order[] = $call[0];
+        }
+    }
+    // 767-byte key prefix of COMPACT / REDUNDANT rows; utf8mb4 needs 4 bytes a character.
+    foreach (['domain', 'kind', 'lock_key'] as $indexed) {
+        ok($lengths[$indexed] * 4 <= 767, "{$indexed}({$lengths[$indexed]}) fits 767 bytes");
+    }
+    eq(['unique', 'index'], $order);
+    ok(IR\ModuleTable::hasLockKeyUnique());
+});
+
+test('table: an index that fails to be added is an error, not swallowed; without the UNIQUE key transferredAway is refused', function () {
+    $r = registryWithDomain(['clID' => 'OTHERREG']);
+
+    // The second index fails (key too long): reported on the call that created the table.
+    \WHMCS\Database\Capsule::$failAlter = 'index';
+    $res = sync();
+    contains('1071 Specified key was too long', $res['error']);
+    contains('mod_inregistry', $res['error']);
+    ok(IR\ModuleTable::hasLockKeyUnique(), 'the UNIQUE key came first and exists');
+    eq(['transferredAway' => true], sync(), 'the breaker works');
+
+    // The UNIQUE key itself fails: transferredAway refused, loudly, with the fix.
+    \WHMCS\Database\Capsule::$schemas = [];
+    \WHMCS\Database\Capsule::$tables = [];
+    \WHMCS\Database\Capsule::$failAlter = 'unique';
+    ok(isset(sync()['error']));
+    ok(!IR\ModuleTable::hasLockKeyUnique());
+    $GLOBALS['__modulelog'] = [];
+    $res = sync();
+    ok(!isset($res['transferredAway']));
+    contains('has no UNIQUE key on lock_key', $res['error']);
+    $log = logged('Sync-transferredAway-noUniqueKey');
+    contains('ERROR', $log);
+    contains('ADD UNIQUE', $log);
+    eq([], moduleRows('away'), 'no slot written without the key');
+
+    // Renewals do not need that key.
+    $r = renewSetup('2027-01-10', '2027-01-10');
+    eq(['success' => true], renew(1));
+
+    // The reviewer's probe: indexes gone after create, six transferred-away domains: none marked.
+    $r = new FakeRegistry();
+    for ($i = 1; $i <= 6; $i++) {
+        $r->addDomain("d{$i}.in", ['clID' => 'OTHERREG']);
+    }
+    fake($r);
+    \WHMCS\Database\Capsule::$schemas = [];
+    IR\ModuleTable::ensure();
+    \WHMCS\Database\Capsule::$schemas['mod_inregistry'] = array_values(array_filter(\WHMCS\Database\Capsule::$schemas['mod_inregistry'], function ($c) {
+        return $c[0] !== 'unique' && $c[0] !== 'index';
+    }));
+    $marked = 0;
+    for ($i = 1; $i <= 6; $i++) {
+        $res = IR\ok_epp_SyncDomain(params(['domainid' => 900 + $i, 'domainname' => "d{$i}.in", 'sld' => "d{$i}"]), "d{$i}.in");
+        $marked += !empty($res['transferredAway']) ? 1 : 0;
+    }
+    eq(0, $marked);
+});
+
+test('table: "already exists" from a parallel request is the only create error ignored', function () {
+    \WHMCS\Database\Capsule::$beforeCreate = function () {
+        \WHMCS\Database\Capsule::$schemas['mod_inregistry'] = [['increments', ['id']], ['unique', ['lock_key']]];
+        \WHMCS\Database\Capsule::$tables['mod_inregistry'] = [];
+    };
+    // hasTable() said no, then create() met the table made in between.
+    $orig = \WHMCS\Database\Capsule::$schemas;
+    IR\ModuleTable::ensure();
+    ok(IR\ModuleTable::hasLockKeyUnique());
+
+    \WHMCS\Database\Capsule::$schemas = [];
+    \WHMCS\Database\Capsule::$failCreate = new \RuntimeException('SQLSTATE[HY000]: General error: 1709 Index column size too large. The maximum column size is 767 bytes.');
+    throws(function () {
+        IR\ModuleTable::ensure();
+    }, \AllsWeb\InRegistry\EppException::class, '1709 Index column size too large');
+});
+
 test('ot&e: Sync and TransferSync read domain:info without an auth code, so a returned code proves sponsorship', function () {
     // Another registrar's domain: info without an auth code answers 1000 with its clID and no code.
     $r = registryWithDomain(['clID' => 'OTHERREG', 'authInfo' => 'Their-Code-1']);
@@ -465,42 +595,4 @@ test('ot&e: dates with milliseconds, and a new domain without nameservers (ok, i
     FakeRegistry::$millis = '.999';
     whmcsExpiry('2028-12-12');
     eq('2028-12-12', sync()['expirydate']);
-});
-
-test('renew: a retry the registry refuses with the generic 2400 settles when the target is there', function () {
-    $w = day(20);
-    $r = renewSetup($w, $w);
-    $r->failures['renew:domain'] = ['dropAfter' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
-    ok(isset(renew(1)['error']));
-    // EPP Technical Operations Guide #20016 / #31096: 2400 for an abnormal request.
-    $r->staleCurExpDate = [2400, 'Command failed', 'cannot complete operation'];
-    eq(['success' => true], renew(1), 'retry of a carried-out renewal');
-    eq('done', moduleRows('renew')[0]['state']);
-    eq(plusYears($w, 1), registryExpiry($r));
-
-    // 2400 while the registry is still at curExpDate: kept pending, resent unchanged.
-    $r = renewSetup('2027-01-10', '2027-01-10');
-    $r->failures['renew:domain'] = ['code' => 2400, 'msg' => 'Command failed', 'times' => 1];
-    ok(isset(renew(1)['error']));
-    $rows = moduleRows('renew');
-    eq('pending', end($rows)['state']);
-    eq(['success' => true], renew(1));
-    eq('2028-01-10', registryExpiry($r));
-
-    // 2400 with the registry somewhere else: closed.
-    $r = renewSetup('2027-01-10', '2027-01-10');
-    $r->failures['renew:domain'] = ['drop' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
-    renew(1);
-    $r->domains['example.in']['exDate'] = strtotime('2030-01-10 10:00:00 UTC');
-    $r->staleCurExpDate = [2400, 'Command failed', ''];
-    contains('closed', renew(1)['error']);
-});
-
-test('renew: the stale-curExpDate answer measured on OT&E (2004, no reason) settles a carried-out retry', function () {
-    $r = renewSetup('2027-01-10', '2027-01-10');
-    eq([2004, 'Parameter value range error', ''], $r->staleCurExpDate);
-    $r->failures['renew:domain'] = ['dropAfter' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
-    renew(1);
-    eq(['success' => true], renew(1));
-    contains('Parameter value range error (EPP 2004)', logged('RenewDomain-alreadyDone'));
 });
