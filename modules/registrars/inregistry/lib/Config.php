@@ -6,11 +6,12 @@ const VERSION = '2.1.0';
 const MODULE = 'inregistry';
 
 /**
- * CA that issues the production EPP server certificate ("TRS Production
- * Server Root CA 2026", valid to 4 March 2031). Used to verify the registry
- * when the Registry CA Certificate setting is empty. There is none for OT&E.
+ * CAs that issue the EPP server certificates ("TRS Production Server Root CA
+ * 2026" and "TRS OT&E Server Root CA 2026", both valid to 4 March 2031). Used
+ * to verify the registry when the Registry CA Certificate setting is empty.
  */
 const BUNDLED_CA_PRODUCTION = __DIR__ . '/registry-ca-production.pem';
+const BUNDLED_CA_OTE = __DIR__ . '/registry-ca-ote.pem';
 
 require_once __DIR__ . '/Helper.php';
 require_once __DIR__ . '/EppClient.php';
@@ -36,7 +37,7 @@ function ok_epp_buildConfig(array $config)
         'passphrase' => (string) ($config['passphrase'] ?? ''),
         'cafile' => trim((string) ($config['cafile'] ?? '')),
         // Used when 'cafile' is empty.
-        'cafile_default' => $ote ? '' : BUNDLED_CA_PRODUCTION,
+        'cafile_default' => $ote ? BUNDLED_CA_OTE : BUNDLED_CA_PRODUCTION,
         'identityprefix' => (string) ($config['identityprefix'] ?? ''),
         'connect_timeout' => 30,
         'timeout' => 60,

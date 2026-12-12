@@ -32,11 +32,26 @@ test('tls: production verifies the registry with the bundled CA when the CA fiel
     notContains('PRIVATE KEY', $pem);
 });
 
-test('tls: OT&E without a CA file keeps verification off (no bundled OT&E CA)', function () {
+test('tls: OT&E verifies the registry with the bundled OT&E CA when the CA field is empty', function () {
     $ssl = tlsClient(['TestMode' => 'on', 'cafile' => ''])->exposeSslOptions();
-    eq(false, $ssl['verify_peer']);
-    eq(false, $ssl['verify_peer_name']);
-    ok(!isset($ssl['cafile']));
+    eq(true, $ssl['verify_peer']);
+    eq(true, $ssl['verify_peer_name']);
+    eq('epp.ote.nixiregistry.in', $ssl['peer_name']);
+    eq(\AllsWeb\InRegistry\BUNDLED_CA_OTE, $ssl['cafile']);
+    $cert = openssl_x509_read(file_get_contents($ssl['cafile']));
+    $info = openssl_x509_parse($cert);
+    eq('TRS OT&E Server Root CA 2026', $info['subject']['CN']);
+    eq('b9458ea5ee400321dd349bb573cc5e425a0b3a68e45e039eb6530578bdac8069', openssl_x509_fingerprint($cert, 'sha256'));
+    ok($info['validTo_time_t'] > strtotime('2031-03-01 00:00:00 UTC'), 'valid until March 2031');
+});
+
+test('tls: without any CA file the module refuses to connect, so the password never goes to an unverified server', function () {
+    $config = \AllsWeb\InRegistry\ok_epp_buildConfig(params(['TestMode' => 'on', 'cafile' => '']));
+    $config['cafile_default'] = '';
+    $client = new ScriptedEppClient($config, new FakeRegistry());
+    throws(function () use ($client) {
+        $client->exposeSslOptions();
+    }, \AllsWeb\InRegistry\EppException::class, 'not verified');
 });
 
 test('tls: a configured CA file is used in both environments', function () {

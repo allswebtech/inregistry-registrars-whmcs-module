@@ -46,7 +46,7 @@ function inregistry_GetConfigArray()
         'cafile' => [
             'FriendlyName' => 'Registry CA Certificate (optional)',
             'Type' => 'text',
-            'Description' => 'Absolute path to the registry server CA certificate or chain (PEM). Empty: in production the CA shipped with the module is used; in OT&E the server is not verified.',
+            'Description' => 'Absolute path to the registry server CA certificate or chain (PEM). Empty: the CA shipped with the module for production or OT&E is used.',
         ],
         'clid' => [
             'FriendlyName' => 'Client ID',

@@ -282,8 +282,9 @@ class EppClient
         }
         $text = implode(' ', $reasons);
         if (!empty($ssl['verify_peer']) && preg_match('/certificate verify failed|unable to get (local )?issuer|self[- ]signed certificate|hostname mismatch|did not match expected CN|peer certificate/i', $text)) {
-            $source = $ssl['cafile'] === trim((string) $this->getConfig('cafile_default', ''))
-                ? 'the CA shipped with the module (TRS Production Server Root CA 2026)'
+            $names = [BUNDLED_CA_PRODUCTION => 'TRS Production Server Root CA 2026', BUNDLED_CA_OTE => 'TRS OT&E Server Root CA 2026'];
+            $source = isset($names[$ssl['cafile']])
+                ? 'the CA shipped with the module (' . $names[$ssl['cafile']] . ')'
                 : 'the Registry CA Certificate file';
             $hint .= " The registry's server certificate could not be verified with {$source}."
                 . ' If the registry has given you a new CA certificate, set Registry CA Certificate to that file.';
@@ -321,8 +322,8 @@ class EppClient
         }
 
         // The registry uses a private CA: the configured CA file, else the CA
-        // shipped for production. A CA file that cannot be read stops the
-        // connection: verification is never switched off silently.
+        // shipped for the environment. Without a readable CA file the module
+        // does not connect: the password never goes to an unverified server.
         $cafile = trim((string) $this->getConfig('cafile', ''));
         $default = trim((string) $this->getConfig('cafile_default', ''));
         if ($cafile === '' && $default !== '') {
@@ -333,16 +334,13 @@ class EppClient
         } elseif ($cafile !== '' && !is_readable($cafile)) {
             throw new EppException("Registry CA Certificate {$cafile} is not readable by PHP: fix the path or the file permissions.");
         }
-        if ($cafile !== '') {
-            $ssl['verify_peer'] = true;
-            $ssl['verify_peer_name'] = true;
-            $ssl['allow_self_signed'] = false;
-            $ssl['cafile'] = $cafile;
-        } else {
-            $ssl['verify_peer'] = false;
-            $ssl['verify_peer_name'] = false;
-            $ssl['allow_self_signed'] = true;
+        if ($cafile === '') {
+            throw new EppException('Not connecting: the registry server is not verified without a CA file. Set Registry CA Certificate to the CA file the registry gives you.');
         }
+        $ssl['verify_peer'] = true;
+        $ssl['verify_peer_name'] = true;
+        $ssl['allow_self_signed'] = false;
+        $ssl['cafile'] = $cafile;
         return $ssl;
     }
 
