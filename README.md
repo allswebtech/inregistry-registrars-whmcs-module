@@ -56,8 +56,9 @@ Under the hood:
 - Passwords longer than 16 characters are sent with the EPP Login Security extension
   (RFC 8807) when the registry offers it. The production registry does not offer it
   (December 2026), so keep the EPP password at 6 to 16 characters.
-- The registry's TLS certificate is verified: in production against the registry CA that
-  ships with the module (or your own CA file), in OT&E against the CA file you set.
+- The registry's TLS certificate is always verified, against the registry CA that ships
+  with the module for production and for OT&E, or against your own CA file. Without a CA
+  the module does not connect, so the password never goes to an unverified server.
 - The certificate, key and CA files are checked when you save the settings, and an
   expired certificate, a key that does not match, a wrong pass phrase or a file inside
   the web root is named in plain words.
@@ -120,7 +121,7 @@ transfer cycle against the registry's test system before you go live.
 | **Signed Certificate** | Absolute path to the client certificate (PEM) the registry issued to you, for example `/home/whmcs/epp-certs/registrar-cert.pem`. Any of the registrar console's downloads works: the certificate alone, the certificate with the client CA, or the full chain. Your certificate must be the first one in the file |
 | **Private Key** | Absolute path to the private key (PEM) that belongs to the certificate. Leave empty if the key is in the same file as the certificate |
 | **Pass Phrase** | Pass phrase of the private key, if it has one. Leave empty for an unencrypted key |
-| **Registry CA Certificate** (optional) | Absolute path to the registry's server CA certificate or CA chain (PEM). Leave empty in production: the module then verifies the registry against the CA it ships with (*TRS Production Server Root CA 2026*, valid to 4 March 2031). In OT&E, set the OT&E CA file to have the server verified. A chain file that also holds expired CA certificates is fine |
+| **Registry CA Certificate** (optional) | Absolute path to the registry's server CA certificate or CA chain (PEM). Leave empty: the module then verifies the registry against the CA it ships with (*TRS Production Server Root CA 2026* or *TRS OT&E Server Root CA 2026*, both valid to 4 March 2031). A chain file that also holds expired CA certificates is fine |
 | **Client ID** | Your EPP login (registrar ID) |
 | **Password** | Your EPP password |
 | **Identity Prefix** | Up to 4 letters or digits. The module puts it at the start of every contact ID and transaction ID it creates |
@@ -168,19 +169,34 @@ domain then stays in a 45-day *auto-renew grace period*. The registry charges th
 when those 45 days end, or earlier if you send a renew or a transfer. Deleting the domain
 inside the 45 days costs nothing.
 
-The module handles this so that WHMCS and the registry do not drift apart. While a domain
-is in the auto-renew grace period it compares the registry's expiry date with the expiry
-date stored in WHMCS:
+So the registry's expiry date says nothing about what your customer paid. The module
+compares it with the expiry date stored in WHMCS (*W*) and never moves a domain past
+what WHMCS has billed:
 
-- **Not renewed in WHMCS yet:** the sync reports the *paid-through* date (registry expiry
-  minus one year), so WHMCS shows the domain as expired and keeps sending reminders. When
-  the customer then renews for one year, the module sends no renew command, because the
-  registry has already added that year. A renewal for *N* years sends a renew for *N − 1*.
-- **Already renewed in WHMCS:** the sync reports the registry's expiry date, and a further
-  renewal is sent to the registry as usual.
+- **Renewals** send only the years the registry does not have yet. A registry date one
+  year past *W* means that year is already there (an auto-renewal, a renewal in the
+  registrar console, or a renew whose answer was lost): a 1-year renewal sends no renew
+  command, a 2-year renewal renews one year. The Module Log says why.
+- **Sync** reports the dates in the table below.
 
 WHMCS does not delete unpaid domains at the registry. **Delete domains your customer did
 not renew within the 45 days**, otherwise the registry charges you for the year.
+
+### Domain sync
+
+What the sync cron (and the domain page) reports to WHMCS:
+
+| Registry answer | Reported to WHMCS |
+|---|---|
+| `domain:info` refused with 2201 (authorization error), or another registrar named as sponsor (`clID`) and no auth code returned | `transferredAway`: WHMCS marks the domain *Transferred Away* and stops invoicing it |
+| *W* has passed and the registry date is at least a year later (the registry renewed the domain, the customer has not paid) | *W*, expired. The Module Log names the registry date |
+| In the auto-renew grace period and *W* unknown or older than the registry date minus 183 days | registry date minus one year (the paid-through date) |
+| Anything else | the registry date, as a UTC date |
+| Any other error (timeouts, 2303, 2400, a refused login, …) | an error; nothing changes in WHMCS |
+
+Before the first sync, check that the `domain:clID` in a `domain:info` answer in the
+Module Log is your Client ID (letter case does not matter). A registry that wrote it
+differently would otherwise make the sync mark domains as transferred away.
 
 ### Transfers
 
@@ -221,7 +237,9 @@ to see the exact EPP request and the registry's answer.
 | `Parameter value policy error` (2306) on a contact | The registry rejected a contact field. The Module Log shows which one |
 | `The registry's server certificate could not be verified` | The CA file is not the one that issued the registry's server certificate. Use the CA file for the environment you connect to (OT&E or production). If the registry has moved to a new CA, set *Registry CA Certificate* to the new CA file from the registrar console |
 | `Signed Certificate expired on …`, `Private Key does not belong to the Signed Certificate`, `put your certificate (…) first` | Shown when you save the settings and with every failed connection. Install the certificate the registry issued for your current key, with your certificate first in the file |
-| `… is inside the web root` | Move the certificate and key outside the WHMCS folder and the web server's document root, then update the paths |
+| `… is inside the web root` | The message gives the `mkdir`, `mv` and `chmod` commands and the new path to enter |
+| `… path "…" is relative` | Enter the absolute path of the file |
+| Clients see `The domain registry cannot be reached right now` | The connection failed. The Module Log has the full reason (action `connect-error`) |
 | `Command syntax error (EPP 2001)` on login with a long password | The production registry does not offer RFC 8807, so passwords are limited to 16 characters. Set a shorter password in the registrar console |
 | `only English letters, digits and ASCII punctuation in contact details` | The registry accepts ASCII only in the international postal address. Change the named field in the client's details |
 
@@ -250,7 +268,7 @@ changes nothing in WHMCS's database. To go back, put the old files back.
 4. Delete the old `modules/registrars/inregistry/logs` folder. Version 2 does not use it,
    and old debug logs in it can contain EPP passwords and auth codes.
 5. Open the registrar settings, correct the certificate and key paths if you moved them,
-   leave *Registry CA Certificate* empty in production, and click **Save Changes**. The
+   leave *Registry CA Certificate* empty, and click **Save Changes**. The
    module checks the files and then logs in to the registry.
 6. Open one domain in WHMCS and check that nameservers, lock and expiry date are shown.
 
@@ -260,15 +278,24 @@ What works differently from 1.x:
   production, with the CA it ships with or the file you set.
 - **Identity Prefix** must be letters and digits only (1.x accepted any 4 characters).
   This is checked when you save; saved settings keep working until then.
-- **Expiry dates.** The sync reports the registry's date in UTC. 1.x converted it to the
-  server's time zone, which on a server ahead of UTC (India) made some dates one day
-  later, so the first sync can move such a date back by one day. While a domain is in the
-  45-day auto-renew grace period, the sync reports the paid-through date (see
-  [Auto-renew grace period](#auto-renew-grace-period)).
+- **Expiry dates (a one-time change).** The sync reports the registry's date in UTC.
+  1.x converted it to the server's time zone. On a server set to India time (UTC+5:30),
+  a registry expiry of `2027-03-04T18:30:00Z` or later in the day was shown by 1.x as
+  2027-03-05; 2.x shows 2027-03-04. The first sync after the upgrade moves such dates
+  back by one day, once.
+- **Unpaid renewals and transfers away.** The sync no longer reports a year the
+  registry renewed but the customer did not pay, and it marks domains another registrar
+  now sponsors as *Transferred Away* (see [Domain sync](#domain-sync)). Domains that 1.x
+  already moved forward stay as they are.
+- **Renewals** send only the years the registry does not have yet.
 - **Get EPP Code** sets and shows a new auth code when the registry does not return the
   current one.
 - **Errors** include the EPP result code, and contact data with characters outside ASCII
-  is refused with the field named instead of the registry's bare error.
+  is refused with the field named instead of the registry's bare error. In the client
+  area, connection and module errors read "The domain registry cannot be reached right
+  now"; the details are in the Module Log.
+- **Paths.** Certificate, key and CA paths must be absolute (1.x defaulted to bare file
+  names) and outside the web root. Saving the settings says how to fix either.
 
 Rollback: put the backed-up folder back. The only thing version 2 adds to WHMCS is the
 *Registry CA Certificate* setting, which 1.x ignores.

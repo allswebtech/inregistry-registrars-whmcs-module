@@ -8,18 +8,37 @@ All notable changes to this project are listed here. The format follows
 
 ### Security
 
-- In production the registry's TLS certificate is now verified even when *Registry CA
-  Certificate* is empty, against the registry CA that ships with the module
-  (`lib/registry-ca-production.pem`, *TRS Production Server Root CA 2026*, valid to
-  4 March 2031). OT&E keeps verifying only with a CA file you set.
+- The registry's TLS certificate is now always verified. With *Registry CA Certificate*
+  empty, the module uses the CA it ships with: `lib/registry-ca-production.pem`
+  (*TRS Production Server Root CA 2026*) or `lib/registry-ca-ote.pem` (*TRS OT&E Server
+  Root CA 2026*), both valid to 4 March 2031. Without a CA the module does not connect,
+  so the EPP password never goes to an unverified server.
 - A configured CA file that PHP could not read switched verification off without a word.
   It now stops the connection with a clear message.
 - Saving the settings refuses a certificate or key path inside the WHMCS folder or the web
   server's document root (symbolic links included), because such a file may be
-  downloadable over HTTP.
+  downloadable over HTTP. The message gives the commands to move it and the new path.
+- An auth code the registry echoed inside `<value><domain:authInfo><domain:pw>` reached
+  the error shown to admins and clients and WHMCS's failed-actions log. Every password
+  and auth code of a command is now masked in error text, in all its written forms.
+- Connection errors name the CA path and the certificate's CN and expiry. Outside the
+  admin area and the cron they now read "The domain registry cannot be reached right
+  now"; the full text goes to the Module Log, which had no entry for a failed connection.
 
 ### Fixed
 
+- **A renew retried after a lost answer renewed again.** The registry ended a year ahead
+  of WHMCS and the registrar paid twice. Renewals now send only the years the registry
+  does not have yet compared with WHMCS's expiry date (none for such a retry), with the
+  reason in the Module Log.
+- **An unpaid auto-renewal showed as paid after the grace period.** The registry renews
+  .IN domains itself and bills the registrar; after the 45-day grace period the sync
+  reported the registry's new date, so WHMCS showed the domain active for a year nobody
+  paid. When WHMCS's date has passed and the registry is at least a year further, the
+  sync now keeps WHMCS's date (expired) and logs the registry date.
+- **Domains transferred to another registrar stayed active** and kept being invoiced.
+  The sync now reports `transferredAway` when `domain:info` is refused with 2201 or names
+  another sponsor without returning the auth code. Other errors never do.
 - Certificate problems were reported only as a failed TLS handshake. Saving the settings,
   and every failed connection, now name the problem: an expired or not yet valid client
   certificate, a key that belongs to another certificate, a CA certificate placed before
@@ -34,10 +53,16 @@ All notable changes to this project are listed here. The format follows
   to *Modify Nameserver*.
 - A login refused because the password is longer than 16 characters now says why: the
   production registry does not offer the Login Security extension.
+- Saving the settings with a relative path (1.x defaulted to `csr-signed.pem`) now says
+  so; PHP resolved such a path differently in the admin area and in the cron.
 
 ### Changed
 
-- README: the upgrade steps from 1.x, what behaves differently, and the rollback; the
+- **One-time change of some expiry dates.** Dates are the registry's UTC date. 1.x
+  converted them to the server's time zone: on a server set to India time, a registry
+  expiry of `2027-03-04T18:30:00Z` or later in the day showed as 2027-03-05 and now shows
+  as 2027-03-04. The first sync after the upgrade moves such dates back by one day.
+- README: domain sync mapping, the upgrade steps from 1.x, what behaves differently, and the rollback; the
   registry's IP access lists; the certificate formats the registrar console offers.
 
 ## [2.0.0] - 2026-11-14
