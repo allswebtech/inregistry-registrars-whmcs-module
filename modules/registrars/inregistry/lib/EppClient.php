@@ -555,15 +555,16 @@ class EppClient
             }
             $details = $res->texts('epp:extValue/epp:reason', $result);
             foreach ($res->nodes('epp:value | epp:extValue/epp:value', $result) as $value) {
-                $first = null;
-                foreach ($value->childNodes as $child) {
-                    if ($child instanceof \DOMElement) {
-                        $first = $child;
+                // Never echo a secret: skip a value that holds a pw/newPW/authInfo at any depth.
+                $secretInside = false;
+                foreach ($value->getElementsByTagName('*') as $child) {
+                    if (in_array($child->localName, ['pw', 'newPW', 'authInfo'], true)) {
+                        $secretInside = true;
                         break;
                     }
                 }
-                if ($first !== null && in_array($first->localName, ['pw', 'newPW'], true)) {
-                    continue; // never echo secrets into an error message
+                if ($secretInside) {
+                    continue;
                 }
                 $text = trim(preg_replace('/\s+/', ' ', $value->textContent));
                 if ($text !== '') {
@@ -578,7 +579,9 @@ class EppClient
             $errors[] = $msg . ($details ? ': ' . implode('; ', $details) : '') . " (EPP {$code})";
         }
         if ($errors) {
-            throw new EppException(implode(' | ', $errors), $errorCode);
+            // A registry may quote what it was sent: mask every password and auth code of the command.
+            $sent = ok_epp_maskXml($xml)[1];
+            throw new EppException(ok_epp_maskSecrets(implode(' | ', $errors), array_merge($this->secrets, $sent)), $errorCode);
         }
 
         $first = $results[0];

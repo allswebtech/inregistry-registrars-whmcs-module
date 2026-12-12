@@ -196,7 +196,7 @@ class FakeRegistry
                 if (!empty($f['drop'])) {
                     return null;
                 }
-                return $this->error($f['code'], $f['msg'], $f['reason'] ?? '');
+                return $this->error($f['code'], $f['msg'], $f['reason'] ?? '', $f['value'] ?? '');
             }
         }
 

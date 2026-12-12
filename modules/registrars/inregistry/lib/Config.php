@@ -167,6 +167,39 @@ function ok_epp_maskXml($xml)
 }
 
 /**
+ * Every written form of the given secrets (as is, WHMCS-decoded, XML-escaped),
+ * longest first, for masking. Values under 4 characters are left alone.
+ */
+function ok_epp_secretForms(array $secrets)
+{
+    $forms = [];
+    foreach ($secrets as $secret) {
+        $secret = (string) $secret;
+        if (strlen($secret) < 4) {
+            continue;
+        }
+        $decoded = ok_epp_decodeWhmcs($secret);
+        foreach ([$secret, $decoded, ok_epp_xmlEscape($secret), ok_epp_xmlEscape($decoded), htmlspecialchars($decoded, ENT_QUOTES, 'UTF-8')] as $form) {
+            if (strlen($form) >= 4) {
+                $forms[] = $form;
+            }
+        }
+    }
+    $forms = array_values(array_unique($forms));
+    usort($forms, function ($a, $b) {
+        return strlen($b) - strlen($a);
+    });
+    return $forms;
+}
+
+/** $text with every form of $secrets replaced by ***. */
+function ok_epp_maskSecrets($text, array $secrets)
+{
+    $forms = ok_epp_secretForms($secrets);
+    return $forms ? str_replace($forms, '***', (string) $text) : (string) $text;
+}
+
+/**
  * The only log of this module: WHMCS module log (Utilities > Logs > Module Log).
  */
 function ok_epp_modulelog($send, $responsedata, $action, array $secrets = [])
@@ -181,23 +214,7 @@ function ok_epp_modulelog($send, $responsedata, $action, array $secrets = [])
     list($sendMasked, $s1) = ok_epp_maskXml($send);
     list($respMasked, $s2) = ok_epp_maskXml($responsedata);
 
-    $replace = [];
-    foreach (array_merge($secrets, $s1, $s2) as $secret) {
-        $secret = (string) $secret;
-        if (strlen($secret) < 4) {
-            continue;
-        }
-        $replace[] = $secret;
-        $decoded = ok_epp_decodeWhmcs($secret);
-        if ($decoded !== $secret && strlen($decoded) >= 4) {
-            $replace[] = $decoded;
-        }
-        $encoded = ok_epp_xmlEscape($secret);
-        if ($encoded !== $secret && $encoded !== '') {
-            $replace[] = $encoded;
-        }
-    }
-    $replace = array_values(array_unique($replace));
+    $replace = ok_epp_secretForms(array_merge($secrets, $s1, $s2));
 
     // Belt and braces: also strip any literal occurrence of a known secret.
     if ($replace) {

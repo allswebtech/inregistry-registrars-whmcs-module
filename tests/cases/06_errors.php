@@ -105,3 +105,32 @@ test('errors: module log masks passwords and auth codes, keeps domain:clID', fun
     $masked = \AllsWeb\InRegistry\ok_epp_maskXml('<login><clID>R</clID><pw>a</pw><newPW>b</newPW></login><x:pw a="1">c</x:pw><loginSec:pw>long-password-xx</loginSec:pw><loginSec:newPW>n</loginSec:newPW><pw>[LOGIN-SECURITY]</pw>');
     eq('<login><clID>***</clID><pw>***</pw><newPW>***</newPW></login><x:pw a="1">***</x:pw><loginSec:pw>***</loginSec:pw><loginSec:newPW>***</loginSec:newPW><pw>[LOGIN-SECURITY]</pw>', $masked[0]);
 });
+
+test('errors: auth codes never reach an error message, however the registry echoes them', function () {
+    $code = 'Tr$1\\2&<x>';
+    $domainNs = 'urn:ietf:params:xml:ns:domain-1.0';
+    $cases = [
+        'value: nested authInfo/pw' => ['value' => '<domain:authInfo xmlns:domain="' . $domainNs . '"><domain:pw>' . htmlspecialchars($code, ENT_XML1) . '</domain:pw></domain:authInfo>', 'reason' => 'bad auth'],
+        'reason quotes the code' => ['reason' => 'authInfo ' . $code . ' is not valid'],
+        'reason quotes it XML-escaped' => ['reason' => 'authInfo ' . htmlspecialchars($code, ENT_XML1 | ENT_QUOTES) . ' is not valid'],
+    ];
+    foreach ($cases as $name => $failure) {
+        $r = fake();
+        $r->failures['transfer:domain'] = ['code' => 2202, 'msg' => 'Invalid authorization information'] + $failure;
+        $res = inregistry_TransferDomain(params(['sld' => 'other', 'domainname' => 'other.in', 'transfersecret' => $code]));
+        contains('Invalid authorization information', $res['error'], $name);
+        contains('(EPP 2202)', $res['error'], $name);
+        foreach ([$code, htmlspecialchars($code, ENT_XML1 | ENT_QUOTES), 'Tr$1'] as $form) {
+            notContains($form, $res['error'], "{$name}: " . $form);
+        }
+    }
+
+    // The same for domain:info with an auth code, at the client level.
+    $r = new FakeRegistry();
+    $r->failures['info:domain'] = ['code' => 2202, 'msg' => 'Invalid authorization information', 'reason' => 'wrong code Secret-Code-77'];
+    $c = client($r);
+    $e = throws(function () use ($c) {
+        $c->domainInfo('example.in', 'Secret-Code-77');
+    }, \AllsWeb\InRegistry\EppException::class, 'Invalid authorization information');
+    notContains('Secret-Code-77', $e->getMessage());
+});
