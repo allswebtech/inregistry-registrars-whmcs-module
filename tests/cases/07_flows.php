@@ -575,3 +575,41 @@ test('flow: a transient or unrelated error never becomes transferredAway', funct
     $res = IR\ok_epp_SyncDomain(params(), 'example.in');
     ok(isset($res['error']) && !isset($res['transferredAway']), 'login 2201: ' . json_encode($res));
 });
+
+test('flow: glue IP addresses compare in canonical form (the registry returns IPv6 written out in full)', function () {
+    eq('2001:db8:0:0:0:0:0:10', FakeRegistry::registryIp('2001:DB8::10'));
+    eq('2001:db8::10', IR\ok_epp_canonicalIp('2001:db8:0:0:0:0:0:10'));
+    eq('2001:db8::10', IR\ok_epp_canonicalIp(' 2001:DB8:0000::0010 '));
+    eq('192.0.2.1', IR\ok_epp_canonicalIp('192.0.2.1'));
+    eq('not-an-ip', IR\ok_epp_canonicalIp('Not-An-IP'));
+
+    $r = fake();
+    eq(['success' => true], IR\ok_epp_RegisterNameserver(params(['nameserver' => 'ns1.example.in', 'ipaddress' => '2001:db8::10'])));
+    eq(['2001:db8:0:0:0:0:0:10'], $r->hosts['ns1.example.in']['addr']);
+    // The same address, written another way: already there, nothing sent.
+    eq(['success' => true], IR\ok_epp_RegisterNameserver(params(['nameserver' => 'ns1.example.in', 'ipaddress' => '2001:DB8:0:0::10'])));
+    eq([], $r->commandsFor('update:host'));
+
+    // Modify: the current address as WHMCS writes it; the removal names it as the registry stores it.
+    eq(['success' => true], IR\ok_epp_ModifyNameserver(params(['nameserver' => 'ns1.example.in', 'currentipaddress' => '2001:db8::10', 'newipaddress' => '2001:db8::11'])));
+    eq(['2001:db8:0:0:0:0:0:11'], $r->hosts['ns1.example.in']['addr']);
+    contains('<host:rem><host:addr ip="v6">2001:db8:0:0:0:0:0:10</host:addr></host:rem>', lastCommand($r, 'update:host'));
+
+    // A current address the host does not have: named, nothing sent.
+    $before = count($r->commandsFor('update:host'));
+    $res = IR\ok_epp_ModifyNameserver(params(['nameserver' => 'ns1.example.in', 'currentipaddress' => '2001:db8::99', 'newipaddress' => '2001:db8::12']));
+    contains('does not have 2001:db8::99', $res['error']);
+    contains('2001:db8::11', $res['error']);
+    eq($before, count($r->commandsFor('update:host')));
+
+    // New address already on the host: only the old one is removed, no duplicate add.
+    IR\ok_epp_RegisterNameserver(params(['nameserver' => 'ns2.example.in', 'ipaddress' => '192.0.2.20']));
+    $r->hosts['ns2.example.in']['addr'][] = '2001:db8:0:0:0:0:0:20';
+    eq(['success' => true], IR\ok_epp_ModifyNameserver(params(['nameserver' => 'ns2.example.in', 'currentipaddress' => '192.0.2.20', 'newipaddress' => '2001:db8::20'])));
+    eq(['2001:db8:0:0:0:0:0:20'], $r->hosts['ns2.example.in']['addr']);
+    notContains('<host:add>', lastCommand($r, 'update:host'));
+    // Same old and new address: nothing to do.
+    $before = count($r->commandsFor('update:host'));
+    eq(['success' => true], IR\ok_epp_ModifyNameserver(params(['nameserver' => 'ns2.example.in', 'currentipaddress' => '2001:DB8::20', 'newipaddress' => '2001:db8:0::20'])));
+    eq($before, count($r->commandsFor('update:host')));
+});

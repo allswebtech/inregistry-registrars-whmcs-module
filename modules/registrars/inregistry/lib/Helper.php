@@ -1472,17 +1472,43 @@ function ok_epp_RegisterNameserver(array $config)
             return ['success' => true];
         }
         // The host exists: only a success when it already has this address.
-        $packed = function ($ip) {
-            $bin = @inet_pton(trim((string) $ip));
-            return $bin === false ? strtolower(trim((string) $ip)) : $bin;
-        };
         $addrs = $con->hostInfo(ok_epp_lowerHost($config['nameserver']))['host']['addr'];
-        if (in_array($packed($config['ipaddress']), array_map($packed, $addrs), true)) {
+        if (ok_epp_findIp($config['ipaddress'], $addrs) !== null) {
             return ['success' => true];
         }
         throw new EppException('Nameserver ' . ok_epp_lowerHost($config['nameserver']) . ' already exists at the registry with '
-            . ($addrs ? implode(', ', $addrs) : 'no IP address') . ': use Modify Nameserver to change its IP address.');
+            . ($addrs ? implode(', ', array_map('AllsWeb\\InRegistry\\ok_epp_canonicalIp', $addrs)) : 'no IP address') . ': use Modify Nameserver to change its IP address.');
     });
+}
+
+/**
+ * An IP address in canonical form: IPv6 as RFC 5952 (lower case, "::"),
+ * IPv4 dotted-quad. Anything that is no address comes back trimmed and lower case.
+ * The registry returns IPv6 written out in full (2001:db8:0:0:0:0:0:10).
+ */
+function ok_epp_canonicalIp($ip)
+{
+    $ip = trim((string) $ip);
+    $bin = @inet_pton($ip);
+    if ($bin !== false) {
+        $text = @inet_ntop($bin);
+        if ($text !== false) {
+            return strtolower($text);
+        }
+    }
+    return strtolower($ip);
+}
+
+/** The entry of $addrs (as the registry wrote it) that is the address $ip, or null. */
+function ok_epp_findIp($ip, array $addrs)
+{
+    $want = ok_epp_canonicalIp($ip);
+    foreach ($addrs as $addr) {
+        if (ok_epp_canonicalIp($addr) === $want) {
+            return (string) $addr;
+        }
+    }
+    return null;
 }
 
 function ok_epp_ModifyNameserver(array $config)
@@ -1491,7 +1517,19 @@ function ok_epp_ModifyNameserver(array $config)
         return ['error' => 'Empty required parameters values'];
     }
     return ok_epp_withClient($config, function ($con) use ($config) {
-        $con->hostUpdate($config['nameserver'], $config['newipaddress'], $config['currentipaddress']);
+        $name = ok_epp_lowerHost($config['nameserver']);
+        $addrs = $con->hostInfo($name)['host']['addr'];
+        // The registry writes addresses its own way: remove the one it stores, compare canonically.
+        $current = ok_epp_findIp($config['currentipaddress'], $addrs);
+        if ($current === null) {
+            throw new EppException("Nameserver {$name} does not have " . ok_epp_canonicalIp($config['currentipaddress']) . ' at the registry; it has '
+                . ($addrs ? implode(', ', array_map('AllsWeb\\InRegistry\\ok_epp_canonicalIp', $addrs)) : 'no IP address') . '.');
+        }
+        if (ok_epp_canonicalIp($config['currentipaddress']) === ok_epp_canonicalIp($config['newipaddress'])) {
+            return ['success' => true];
+        }
+        $add = ok_epp_findIp($config['newipaddress'], $addrs) === null ? $config['newipaddress'] : null;
+        $con->hostUpdate($name, $add, $current);
         return ['success' => true];
     });
 }
