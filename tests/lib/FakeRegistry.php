@@ -43,6 +43,11 @@ class FakeRegistry
     public $greetingOverride = null;
     /** avail attribute values used by domain check: ['true', 'false'] or ['1', '0'] */
     public $availWords = ['true', 'false'];
+    /**
+     * domain:info of a domain another registrar sponsors: 'limited' (RFC 5731
+     * 3.1.2: no authInfo) or '2201' (EPP Technical Operations Guide #20007).
+     */
+    public $foreignInfo = 'limited';
     /** command keys deliberately NOT validated against the XSDs (each use says why) */
     public $schemaExempt = [];
 
@@ -349,6 +354,10 @@ class FakeRegistry
             return $this->error(2303, 'Object does not exist');
         }
         $d = $this->domains[$name];
+        $foreign = strcasecmp($d['clID'], $this->clID) !== 0;
+        if ($foreign && $this->foreignInfo === '2201') {
+            return $this->error(2201, 'Authorization error', 'not authorized to access domain object');
+        }
         $x = '<domain:infData xmlns:domain="' . self::NS['domain'] . '">'
             . '<domain:name>' . self::esc($d['name']) . '</domain:name><domain:roid>D' . abs(crc32($name)) . '-IN</domain:roid>';
         foreach ($d['status'] as $s) {
@@ -375,7 +384,7 @@ class FakeRegistry
         $x .= '<domain:clID>' . self::esc($d['clID']) . '</domain:clID><domain:crID>' . self::esc($d['clID']) . '</domain:crID>'
             . '<domain:crDate>' . self::date($d['crDate']) . '</domain:crDate>'
             . '<domain:exDate>' . self::date($d['exDate']) . '</domain:exDate>';
-        if ($d['authInfo'] !== '') {
+        if ($d['authInfo'] !== '' && (!$foreign || !empty($d['authInfoToAll']))) {
             $x .= '<domain:authInfo><domain:pw>' . self::esc($d['authInfo']) . '</domain:pw></domain:authInfo>';
         }
         $x .= '</domain:infData>';

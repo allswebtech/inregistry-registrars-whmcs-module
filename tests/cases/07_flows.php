@@ -566,3 +566,49 @@ test('flow: Sync reports a renewal made in the registrar console while the WHMCS
     list($r, $w) = autoRenewedDaysAgo(0, true);
     eq(['active' => true, 'expirydate' => $w], IR\ok_epp_SyncDomain(params(), 'example.in'));
 });
+
+test('flow: Sync reports transferredAway when another registrar sponsors the domain', function () {
+    // domain:info answered, with another registrar as clID (and, per RFC 5731, no auth code).
+    $r = registryWithDomain(['clID' => 'OTHERREG']);
+    $GLOBALS['__modulelog'] = [];
+    eq(['transferredAway' => true], IR\ok_epp_SyncDomain(params(), 'example.in'));
+    eq(['transferredAway' => true], inregistry_Sync(params()));
+    contains('OTHERREG', implode("\n", array_column($GLOBALS['__modulelog'], 'response')));
+
+    // domain:info refused with 2201 (the registry's answer for a domain we do not sponsor).
+    $r = registryWithDomain(['clID' => 'OTHERREG']);
+    $r->foreignInfo = '2201';
+    eq(['transferredAway' => true], IR\ok_epp_SyncDomain(params(), 'example.in'));
+
+    // Ours: the same ID in another letter case.
+    registryWithDomain(['clID' => 'registrar1', 'exDate' => strtotime('2099-03-05 10:00:00 UTC')]);
+    eq(['active' => true, 'expirydate' => '2099-03-05'], IR\ok_epp_SyncDomain(params(), 'example.in'));
+
+    // Another clID, but the registry returns the auth code, which only the sponsor gets:
+    // the IDs are written differently, the domain is ours. Synced normally, warning logged.
+    registryWithDomain(['clID' => 'REGISTRAR1-EPP', 'authInfoToAll' => true, 'exDate' => strtotime('2099-03-05 10:00:00 UTC')]);
+    $GLOBALS['__modulelog'] = [];
+    eq(['active' => true, 'expirydate' => '2099-03-05'], IR\ok_epp_SyncDomain(params(), 'example.in'));
+    contains('REGISTRAR1-EPP', implode("\n", array_column($GLOBALS['__modulelog'], 'response')));
+});
+
+test('flow: a transient or unrelated error never becomes transferredAway', function () {
+    $failures = [
+        ['code' => 2400, 'msg' => 'Command failed'],
+        ['code' => 2502, 'msg' => 'Session limit exceeded'],
+        ['code' => 2303, 'msg' => 'Object does not exist'],
+        ['code' => 2500, 'msg' => 'Command failed; server closing connection'],
+        ['drop' => true, 'code' => 0, 'msg' => ''],
+    ];
+    foreach ($failures as $f) {
+        $r = registryWithDomain(['clID' => 'OTHERREG']);
+        $r->failures['info:domain'] = $f;
+        $res = IR\ok_epp_SyncDomain(params(), 'example.in');
+        ok(isset($res['error']) && !isset($res['transferredAway']), json_encode($f) . ' => ' . json_encode($res));
+    }
+    // Login refused (2200) and connection failures as well.
+    $r = registryWithDomain(['clID' => 'OTHERREG']);
+    $r->failures['login'] = ['code' => 2201, 'msg' => 'Authorization error'];
+    $res = IR\ok_epp_SyncDomain(params(), 'example.in');
+    ok(isset($res['error']) && !isset($res['transferredAway']), 'login 2201: ' . json_encode($res));
+});

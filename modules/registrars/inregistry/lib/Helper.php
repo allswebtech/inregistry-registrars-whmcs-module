@@ -1056,7 +1056,26 @@ function ok_epp_RequestDelete(array $config, $domainName)
 function ok_epp_SyncDomain(array $config, $domainName)
 {
     return ok_epp_withClient($config, function ($con) use ($config, $domainName) {
-        $info = $con->domainInfo($domainName)['domain'];
+        // Transferred to another registrar: domain:info refused with 2201 (EPP Technical
+        // Operations Guide #20007), or answered with another sponsor and, as RFC 5731
+        // gives it only to the sponsor, without the auth code. Any other error stays an error.
+        try {
+            $info = $con->domainInfo($domainName)['domain'];
+        } catch (EppException $e) {
+            if ($e->getCode() === 2201) {
+                ok_epp_modulelog($domainName, 'domain:info refused with 2201 (authorization error): this registrar no longer sponsors the domain. Reporting transferredAway.', 'Sync-transferredAway');
+                return ['transferredAway' => true];
+            }
+            throw $e;
+        }
+        $ours = trim((string) ($config['clid'] ?? ''));
+        if ($info['clID'] !== '' && $ours !== '' && strcasecmp($info['clID'], $ours) !== 0) {
+            if ($info['authInfo'] === '') {
+                ok_epp_modulelog($domainName, "The registry names {$info['clID']} as sponsor, not this registrar ({$ours}). Reporting transferredAway.", 'Sync-transferredAway');
+                return ['transferredAway' => true];
+            }
+            ok_epp_modulelog($domainName, "The registry names {$info['clID']} as sponsor while the Client ID is {$ours}, but it returned the auth code, which only the sponsor gets: synced as ours.", 'Sync-clID');
+        }
         $expiry = ok_epp_syncExpiry($config, $info, $domainName);
         if ($expiry === '') {
             throw new EppException('Empty expDate date for domain: ' . $domainName);
