@@ -215,12 +215,12 @@ test('schema: host check/info/create/update/delete, poll req/ack', function () {
     $check = $c->hostCheck(['ns1.example.in', 'ns2.example.in']);
     eq([true, true], array_column($check['host'], 'avail'));
     $c->hostCreate('ns1.example.in', ['192.0.2.1', '2001:db8::1', 'not-an-ip']);
-    eq(['192.0.2.1', '2001:db8::1'], $r->hosts['ns1.example.in']['addr']);
+    eq(['192.0.2.1', '2001:db8:0:0:0:0:0:1'], $r->hosts['ns1.example.in']['addr'], 'stored as the registry writes it');
     $c->hostCreate('ns2.example.in');
     $info = $c->hostInfo('ns1.example.in');
-    eq(['192.0.2.1', '2001:db8::1'], $info['host']['addr']);
+    eq(['192.0.2.1', '2001:db8:0:0:0:0:0:1'], $info['host']['addr']);
     $c->hostUpdate('ns1.example.in', ['192.0.2.2'], ['192.0.2.1']);
-    eq(['2001:db8::1', '192.0.2.2'], $r->hosts['ns1.example.in']['addr']);
+    eq(['2001:db8:0:0:0:0:0:1', '192.0.2.2'], $r->hosts['ns1.example.in']['addr']);
     $before = count($r->commands);
     $c->hostUpdate('ns1.example.in', [], []);
     eq($before, count($r->commands), 'empty host update sends nothing');
