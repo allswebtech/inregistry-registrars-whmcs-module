@@ -447,3 +447,19 @@ test('flow: nameserver (host) management', function () {
     eq(['error' => 'Empty required parameters values'], IR\ok_epp_ModifyNameserver(params(['nameserver' => 'x'])));
     eq(['error' => 'Empty required parameters values'], IR\ok_epp_DeleteNameserver(params()));
 });
+
+test('flow: RegisterNameserver on an existing host succeeds only when it already has that IP', function () {
+    $r = new FakeRegistry();
+    $r->addHost('ns1.example.in', ['192.0.2.9']);
+    fake($r);
+    $res = IR\ok_epp_RegisterNameserver(params(['nameserver' => 'ns1.example.in', 'ipaddress' => '192.0.2.1']));
+    ok(isset($res['error']), 'not reported as registered');
+    contains('ns1.example.in already exists at the registry with 192.0.2.9', $res['error']);
+    contains('Modify Nameserver', $res['error']);
+    eq([], $r->commandsFor('create:host'));
+    eq(['192.0.2.9'], $r->hosts['ns1.example.in']['addr'], 'unchanged');
+
+    eq(['success' => true], IR\ok_epp_RegisterNameserver(params(['nameserver' => 'NS1.example.in', 'ipaddress' => '192.0.2.9'])), 'same IP: nothing to do');
+    eq(['success' => true], IR\ok_epp_RegisterNameserver(params(['nameserver' => 'ns2.example.in', 'ipaddress' => '192.0.2.2'])));
+    eq(['192.0.2.2'], $r->hosts['ns2.example.in']['addr']);
+});

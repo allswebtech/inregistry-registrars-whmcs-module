@@ -948,8 +948,19 @@ function ok_epp_RegisterNameserver(array $config)
         $check = $con->hostCheck($config['nameserver']);
         if (!empty($check['host'][0]['avail'])) {
             $con->hostCreate($config['nameserver'], $config['ipaddress']);
+            return ['success' => true];
         }
-        return ['success' => true];
+        // The host exists: only a success when it already has this address.
+        $packed = function ($ip) {
+            $bin = @inet_pton(trim((string) $ip));
+            return $bin === false ? strtolower(trim((string) $ip)) : $bin;
+        };
+        $addrs = $con->hostInfo(ok_epp_lowerHost($config['nameserver']))['host']['addr'];
+        if (in_array($packed($config['ipaddress']), array_map($packed, $addrs), true)) {
+            return ['success' => true];
+        }
+        throw new EppException('Nameserver ' . ok_epp_lowerHost($config['nameserver']) . ' already exists at the registry with '
+            . ($addrs ? implode(', ', $addrs) : 'no IP address') . ': use Modify Nameserver to change its IP address.');
     });
 }
 
