@@ -43,7 +43,7 @@ test('module: buildConfig', function () {
 });
 
 test('module: config_validate', function () {
-    $cert = tempnam(sys_get_temp_dir(), 'crt');
+    $cert = Certs::path('combined');
     $valid = ['clid' => 'REGISTRAR1', 'pw' => 'secret12', 'local_cert' => $cert, 'local_pk' => '', 'cafile' => '', 'identityprefix' => 'AB12'];
     $r = fake();
     inregistry_config_validate($valid);
@@ -69,7 +69,6 @@ test('module: config_validate', function () {
     throws(function () use ($valid) {
         inregistry_config_validate($valid);
     }, \WHMCS\Exception\Module\InvalidConfiguration::class, 'Authentication error (EPP 2200)');
-    unlink($cert);
 });
 
 test('module: domain name from domainObj, domainname or sld.tld', function () {
@@ -234,4 +233,28 @@ test('module: PHP files lint and avoid PHP 8-only syntax', function () {
             ok(!preg_match($re, $stripped, $m), basename($file) . " uses {$what}: " . ($m[0] ?? ''));
         }
     }
+});
+
+test('module: settings saved by 1.x keep their names, types and meaning', function () {
+    // tblregistrars rows of a 1.x install: these keys and nothing else.
+    $v1 = ['local_cert' => Certs::path('cert'), 'local_pk' => Certs::path('key'), 'passphrase' => '', 'clid' => 'REGISTRAR1',
+        'pw' => 'secret12', 'identityprefix' => 'AB12', 'TestMode' => ''];
+    $config = inregistry_GetConfigArray();
+    $types = ['local_cert' => 'text', 'local_pk' => 'text', 'passphrase' => 'password', 'clid' => 'text', 'pw' => 'password', 'identityprefix' => 'text', 'TestMode' => 'yesno'];
+    foreach ($types as $key => $type) {
+        eq($type, $config[$key]['Type'] ?? null, $key);
+    }
+    $c = \AllsWeb\InRegistry\ok_epp_buildConfig($v1);
+    eq('epp.nixiregistry.in', $c['host']);
+    eq(Certs::path('cert'), $c['local_cert']);
+    eq(Certs::path('key'), $c['local_pk']);
+    eq('', $c['cafile'], 'no cafile row yet');
+    eq(\AllsWeb\InRegistry\BUNDLED_CA_PRODUCTION, $c['cafile_default']);
+    eq('epp.ote.nixiregistry.in', \AllsWeb\InRegistry\ok_epp_buildConfig(['TestMode' => 'on'] + $v1)['host']);
+
+    $r = moduleRegistry();
+    inregistry_config_validate($v1);
+    eq(['ns1' => 'ns1.example.net', 'ns2' => 'ns2.example.net'], inregistry_GetNameservers($v1 + ['domainname' => 'example.in']));
+    eq('locked', inregistry_GetRegistrarLock($v1 + ['domainname' => 'example.in']));
+    eq('secret12', $r->loginPw, 'saved 1.x password used as is');
 });

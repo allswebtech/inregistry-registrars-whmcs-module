@@ -7,3 +7,6 @@ error_log
 *.key
 *.crt
 *.zip
+!/modules/registrars/inregistry/lib/registry-ca-production.pem
+!/modules/registrars/inregistry/lib/registry-ca-ote.pem
+tests/ote/out/

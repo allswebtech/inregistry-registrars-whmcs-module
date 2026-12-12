@@ -261,22 +261,30 @@ test('flow: auto-renew grace, unpaid N=3 renews 2; W unknown behaves as unpaid; 
         eq([], $r->commandsFor('renew:domain'));
     }
 
-    // Without autoRenewPeriod, W does not matter.
+    // Without autoRenewPeriod: W equal to the registry date renews as asked; a registry
+    // already years past W has those years (see "a renew retried after a lost answer").
+    $r = registryWithDomain(['exDate' => strtotime('2027-11-01 10:00:00 UTC')]);
+    whmcsExpiry('2027-11-01');
+    IR\ok_epp_RenewDomain(params(['regperiod' => 1]), 'example.in');
+    eq('1', xp(lastCommand($r, 'renew:domain'))->query('//domain:period')->item(0)->textContent);
+    // A gap that is not whole years is no renewed year: renewed as asked.
     $r = registryWithDomain(['exDate' => strtotime('2027-11-01 10:00:00 UTC')]);
     whmcsExpiry('2020-01-01');
-    eq('2027-11-01', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate']);
     IR\ok_epp_RenewDomain(params(['regperiod' => 1]), 'example.in');
     eq('1', xp(lastCommand($r, 'renew:domain'))->query('//domain:period')->item(0)->textContent);
 });
 
 test('flow: auto-renew grace leap day and stored expiry from tbldomains', function () {
-    registryWithDomain(['rgp' => ['autoRenewPeriod'], 'exDate' => strtotime('2028-02-29 10:00:00 UTC')]);
-    \WHMCS\Database\Capsule::$tables['tbldomains'] = [['id' => 123, 'expirydate' => '2027-02-28']];
-    eq('2027-02-28', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate'], 'unpaid: E - 1y on a leap day');
-    \WHMCS\Database\Capsule::$tables['tbldomains'] = [['id' => 123, 'expirydate' => '2028-02-29']];
-    eq('2028-02-29', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate'], 'paid: E');
+    // Auto-renewed from 29 February 2024 to 28 February 2025.
+    registryWithDomain(['rgp' => ['autoRenewPeriod'], 'exDate' => strtotime('2025-02-28 10:00:00 UTC')]);
+    \WHMCS\Database\Capsule::$tables['tbldomains'] = [['id' => 123, 'expirydate' => '2024-02-29']];
+    eq('2024-02-29', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate'], 'unpaid: the WHMCS date');
+    \WHMCS\Database\Capsule::$tables['tbldomains'] = [['id' => 123, 'expirydate' => '2025-02-28']];
+    eq('2025-02-28', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate'], 'paid: E');
     \WHMCS\Database\Capsule::$tables['tbldomains'] = [['id' => 123, 'expirydate' => '0000-00-00']];
-    eq('2027-02-28', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate']);
+    eq('2024-02-28', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate'], 'W unknown: E - 1y');
+    eq('2025-02-28', IR\ok_epp_addYears('2024-02-29', 1));
+    eq('2028-02-29', IR\ok_epp_addYears('2024-02-29', 4));
 });
 
 test('flow: renew error is reported', function () {
@@ -358,8 +366,33 @@ test('flow: TransferSync when the registry no longer knows the transfer', functi
     eq(true, $res['completed']);
     eq('2027-01-10', $res['expirydate']);
 
+    // Not ours and no transfer pending (rejected or cancelled by the current registrar): failed, not an error for ever.
     $r = registryWithDomain(['clID' => 'OTHERREG']);
-    contains('Object not pending transfer', IR\ok_epp_TransferDomainSync(params(), 'example.in')['error']);
+    eq(['failed' => true, 'reason' => 'The transfer is no longer pending at the registry (rejected or cancelled by the current registrar).'],
+        IR\ok_epp_TransferDomainSync(params(), 'example.in'));
+    foreach ($r->commandsFor('info:domain') as $c) {
+        eq(0, xp($c['xml'])->query('//domain:authInfo')->length, 'info sent without an auth code');
+    }
+});
+
+test('flow: TransferSync after a rejection on a registry that answers 2301 to the query (OT&E)', function () {
+    $r = registryWithDomain(['clID' => 'OTHERREG']);
+    $r->endedTransferQuery = '2301';
+    $r->transfers['example.in'] = ['trStatus' => 'pending', 'exDate' => 0];
+    eq(['completed' => false], IR\ok_epp_TransferDomainSync(params(), 'example.in'));
+    $r->transfers['example.in']['trStatus'] = 'clientRejected';
+    eq(['failed' => true, 'reason' => 'The transfer is no longer pending at the registry (rejected or cancelled by the current registrar).'],
+        IR\ok_epp_TransferDomainSync(params(), 'example.in'));
+    // Approved and forgotten: ours now, completed with the expiry date.
+    $r->domains['example.in']['clID'] = 'REGISTRAR1';
+    $r->transfers['example.in']['trStatus'] = 'clientApproved';
+    $res = IR\ok_epp_TransferDomainSync(params(), 'example.in');
+    eq(true, $res['completed']);
+    eq('2027-01-10', $res['expirydate']);
+    // Other errors stay errors.
+    $r->domains['example.in']['clID'] = 'OTHERREG';
+    $r->failures['transfer:domain'] = ['code' => 2400, 'msg' => 'Command failed'];
+    contains('(EPP 2400)', IR\ok_epp_TransferDomainSync(params(), 'example.in')['error']);
 });
 
 test('flow: a logout that throws does not change the result', function () {
@@ -446,4 +479,162 @@ test('flow: nameserver (host) management', function () {
     eq(['error' => 'Empty required parameters values'], IR\ok_epp_RegisterNameserver(params()));
     eq(['error' => 'Empty required parameters values'], IR\ok_epp_ModifyNameserver(params(['nameserver' => 'x'])));
     eq(['error' => 'Empty required parameters values'], IR\ok_epp_DeleteNameserver(params()));
+});
+
+test('flow: RegisterNameserver on an existing host succeeds only when it already has that IP', function () {
+    $r = new FakeRegistry();
+    $r->addHost('ns1.example.in', ['192.0.2.9']);
+    fake($r);
+    $res = IR\ok_epp_RegisterNameserver(params(['nameserver' => 'ns1.example.in', 'ipaddress' => '192.0.2.1']));
+    ok(isset($res['error']), 'not reported as registered');
+    contains('ns1.example.in already exists at the registry with 192.0.2.9', $res['error']);
+    contains('Modify Nameserver', $res['error']);
+    eq([], $r->commandsFor('create:host'));
+    eq(['192.0.2.9'], $r->hosts['ns1.example.in']['addr'], 'unchanged');
+
+    eq(['success' => true], IR\ok_epp_RegisterNameserver(params(['nameserver' => 'NS1.example.in', 'ipaddress' => '192.0.2.9'])), 'same IP: nothing to do');
+    eq(['success' => true], IR\ok_epp_RegisterNameserver(params(['nameserver' => 'ns2.example.in', 'ipaddress' => '192.0.2.2'])));
+    eq(['192.0.2.2'], $r->hosts['ns2.example.in']['addr']);
+});
+
+/** Registry state $days after WHMCS's expiry date W, auto-renewed $years year(s) on W. */
+function autoRenewedDaysAgo($days, $rgp, $years = 1)
+{
+    $w = gmdate('Y-m-d', strtotime("-{$days} days"));
+    $r = registryWithDomain(['exDate' => strtotime("{$w} 10:00:00 UTC +{$years} years"), 'rgp' => $rgp ? ['autoRenewPeriod'] : []]);
+    whmcsExpiry($w);
+    return [$r, $w, gmdate('Y-m-d', $r->domains['example.in']['exDate'])];
+}
+
+test('flow: Sync never extends a domain the customer has not paid for (grace days 44, 45, 46, multi-year)', function () {
+    $cases = [
+        'day 44, in autoRenewPeriod' => [44, true, 1],
+        'day 45, in autoRenewPeriod' => [45, true, 1],
+        'day 45, grace just ended' => [45, false, 1],
+        'day 46, after the grace' => [46, false, 1],
+        'day 400, registry renewed twice' => [400, false, 2],
+        'three years behind' => [800, false, 3],
+    ];
+    foreach ($cases as $name => $case) {
+        list($r, $w, $e) = autoRenewedDaysAgo($case[0], $case[1], $case[2]);
+        $GLOBALS['__modulelog'] = [];
+        eq(['expired' => true, 'expirydate' => $w], IR\ok_epp_SyncDomain(params(), 'example.in'), $name);
+        eq($w, inregistry_GetDomainInformation(params())->values['ExpiryDate']->toDateString(), $name . ': domain page');
+        $logged = implode("\n", array_column($GLOBALS['__modulelog'], 'response'));
+        contains("registry expiry {$e}", $logged, $name . ': Module Log names the registry date');
+    }
+
+    // The customer pays one year late (day 46): no renew is sent (the registry has the
+    // year already), WHMCS moves W forward, and the next sync reports the registry date.
+    list($r, $w, $e) = autoRenewedDaysAgo(46, false);
+    eq(['success' => true], IR\ok_epp_RenewDomain(params(['regperiod' => 1]), 'example.in'));
+    eq([], $r->commandsFor('renew:domain'));
+    whmcsExpiry($e);
+    eq(['active' => true, 'expirydate' => $e], IR\ok_epp_SyncDomain(params(), 'example.in'));
+});
+
+test('flow: Sync reports a renewal made in the registrar console while the WHMCS date is still ahead', function () {
+    $w = gmdate('Y-m-d', strtotime('+30 days'));
+    $r = registryWithDomain(['exDate' => strtotime("{$w} 10:00:00 UTC +1 year")]);
+    whmcsExpiry($w);
+    $e = gmdate('Y-m-d', $r->domains['example.in']['exDate']);
+    eq(['active' => true, 'expirydate' => $e], IR\ok_epp_SyncDomain(params(), 'example.in'));
+
+    // An expired domain the registry did not renew stays expired on its own date.
+    $w = gmdate('Y-m-d', strtotime('-10 days'));
+    registryWithDomain(['exDate' => strtotime("{$w} 10:00:00 UTC")]);
+    whmcsExpiry($w);
+    eq(['expired' => true, 'expirydate' => $w], IR\ok_epp_SyncDomain(params(), 'example.in'));
+
+    // Day 0: the registry auto-renewed today, WHMCS's date is today.
+    list($r, $w) = autoRenewedDaysAgo(0, true);
+    eq(['active' => true, 'expirydate' => $w], IR\ok_epp_SyncDomain(params(), 'example.in'));
+});
+
+test('flow: Sync reports transferredAway when another registrar sponsors the domain', function () {
+    // domain:info answered, with another registrar as clID (and, per RFC 5731, no auth code).
+    $r = registryWithDomain(['clID' => 'OTHERREG']);
+    $GLOBALS['__modulelog'] = [];
+    eq(['transferredAway' => true], IR\ok_epp_SyncDomain(params(), 'example.in'));
+    eq(['transferredAway' => true], inregistry_Sync(params()));
+    contains('OTHERREG', implode("\n", array_column($GLOBALS['__modulelog'], 'response')));
+
+    // domain:info refused with 2201 (the registry's answer for a domain we do not sponsor).
+    $r = registryWithDomain(['clID' => 'OTHERREG']);
+    $r->foreignInfo = '2201';
+    eq(['transferredAway' => true], IR\ok_epp_SyncDomain(params(), 'example.in'));
+
+    // Ours: the same ID in another letter case.
+    registryWithDomain(['clID' => 'registrar1', 'exDate' => strtotime('2099-03-05 10:00:00 UTC')]);
+    eq(['active' => true, 'expirydate' => '2099-03-05'], IR\ok_epp_SyncDomain(params(), 'example.in'));
+
+    // Another clID, but the registry returns the auth code, which only the sponsor gets:
+    // the IDs are written differently, the domain is ours. Synced normally, warning logged.
+    $r = new FakeRegistry();
+    $r->clID = 'REGISTRAR1-EPP'; // the registry writes our ID so; the Client ID setting says REGISTRAR1
+    $r->addContact('CON1');
+    $r->addDomain('example.in', ['exDate' => strtotime('2099-03-05 10:00:00 UTC')]);
+    fake($r);
+    $GLOBALS['__modulelog'] = [];
+    eq(['active' => true, 'expirydate' => '2099-03-05'], IR\ok_epp_SyncDomain(params(), 'example.in'));
+    contains('REGISTRAR1-EPP', implode("\n", array_column($GLOBALS['__modulelog'], 'response')));
+});
+
+test('flow: a transient or unrelated error never becomes transferredAway', function () {
+    $failures = [
+        ['code' => 2400, 'msg' => 'Command failed'],
+        ['code' => 2502, 'msg' => 'Session limit exceeded'],
+        ['code' => 2303, 'msg' => 'Object does not exist'],
+        ['code' => 2500, 'msg' => 'Command failed; server closing connection'],
+        ['drop' => true, 'code' => 0, 'msg' => ''],
+    ];
+    foreach ($failures as $f) {
+        $r = registryWithDomain(['clID' => 'OTHERREG']);
+        $r->failures['info:domain'] = $f;
+        $res = IR\ok_epp_SyncDomain(params(), 'example.in');
+        ok(isset($res['error']) && !isset($res['transferredAway']), json_encode($f) . ' => ' . json_encode($res));
+    }
+    // Login refused (2200) and connection failures as well.
+    $r = registryWithDomain(['clID' => 'OTHERREG']);
+    $r->failures['login'] = ['code' => 2201, 'msg' => 'Authorization error'];
+    $res = IR\ok_epp_SyncDomain(params(), 'example.in');
+    ok(isset($res['error']) && !isset($res['transferredAway']), 'login 2201: ' . json_encode($res));
+});
+
+test('flow: glue IP addresses compare in canonical form (the registry returns IPv6 written out in full)', function () {
+    eq('2001:db8:0:0:0:0:0:10', FakeRegistry::registryIp('2001:DB8::10'));
+    eq('2001:db8::10', IR\ok_epp_canonicalIp('2001:db8:0:0:0:0:0:10'));
+    eq('2001:db8::10', IR\ok_epp_canonicalIp(' 2001:DB8:0000::0010 '));
+    eq('192.0.2.1', IR\ok_epp_canonicalIp('192.0.2.1'));
+    eq('not-an-ip', IR\ok_epp_canonicalIp('Not-An-IP'));
+
+    $r = fake();
+    eq(['success' => true], IR\ok_epp_RegisterNameserver(params(['nameserver' => 'ns1.example.in', 'ipaddress' => '2001:db8::10'])));
+    eq(['2001:db8:0:0:0:0:0:10'], $r->hosts['ns1.example.in']['addr']);
+    // The same address, written another way: already there, nothing sent.
+    eq(['success' => true], IR\ok_epp_RegisterNameserver(params(['nameserver' => 'ns1.example.in', 'ipaddress' => '2001:DB8:0:0::10'])));
+    eq([], $r->commandsFor('update:host'));
+
+    // Modify: the current address as WHMCS writes it; the removal names it as the registry stores it.
+    eq(['success' => true], IR\ok_epp_ModifyNameserver(params(['nameserver' => 'ns1.example.in', 'currentipaddress' => '2001:db8::10', 'newipaddress' => '2001:db8::11'])));
+    eq(['2001:db8:0:0:0:0:0:11'], $r->hosts['ns1.example.in']['addr']);
+    contains('<host:rem><host:addr ip="v6">2001:db8:0:0:0:0:0:10</host:addr></host:rem>', lastCommand($r, 'update:host'));
+
+    // A current address the host does not have: named, nothing sent.
+    $before = count($r->commandsFor('update:host'));
+    $res = IR\ok_epp_ModifyNameserver(params(['nameserver' => 'ns1.example.in', 'currentipaddress' => '2001:db8::99', 'newipaddress' => '2001:db8::12']));
+    contains('does not have 2001:db8::99', $res['error']);
+    contains('2001:db8::11', $res['error']);
+    eq($before, count($r->commandsFor('update:host')));
+
+    // New address already on the host: only the old one is removed, no duplicate add.
+    IR\ok_epp_RegisterNameserver(params(['nameserver' => 'ns2.example.in', 'ipaddress' => '192.0.2.20']));
+    $r->hosts['ns2.example.in']['addr'][] = '2001:db8:0:0:0:0:0:20';
+    eq(['success' => true], IR\ok_epp_ModifyNameserver(params(['nameserver' => 'ns2.example.in', 'currentipaddress' => '192.0.2.20', 'newipaddress' => '2001:db8::20'])));
+    eq(['2001:db8:0:0:0:0:0:20'], $r->hosts['ns2.example.in']['addr']);
+    notContains('<host:add>', lastCommand($r, 'update:host'));
+    // Same old and new address: nothing to do.
+    $before = count($r->commandsFor('update:host'));
+    eq(['success' => true], IR\ok_epp_ModifyNameserver(params(['nameserver' => 'ns2.example.in', 'currentipaddress' => '2001:DB8::20', 'newipaddress' => '2001:db8:0::20'])));
+    eq($before, count($r->commandsFor('update:host')));
 });

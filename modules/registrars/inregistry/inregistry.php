@@ -29,13 +29,13 @@ function inregistry_GetConfigArray()
             'FriendlyName' => 'Signed Certificate',
             'Type' => 'text',
             'Default' => 'csr-signed.pem',
-            'Description' => 'Absolute path, outside the web root, to the PEM client certificate signed by the registry.',
+            'Description' => 'Absolute path, outside the web root, to the PEM client certificate signed by the registry. The certificate alone or with its CA chain (your certificate first).',
         ],
         'local_pk' => [
             'FriendlyName' => 'Private Key',
             'Type' => 'text',
             'Default' => 'username-key.pem',
-            'Description' => 'Absolute path, outside the web root, to the PEM private key of the certificate.',
+            'Description' => 'Absolute path, outside the web root, to the PEM private key of the certificate. Leave empty if the key is in the certificate file.',
         ],
         'passphrase' => [
             'FriendlyName' => 'Pass Phrase',
@@ -46,7 +46,7 @@ function inregistry_GetConfigArray()
         'cafile' => [
             'FriendlyName' => 'Registry CA Certificate (optional)',
             'Type' => 'text',
-            'Description' => 'Absolute path to the registry CA certificate (PEM). When set, the registry server certificate is verified.',
+            'Description' => 'Absolute path to the registry server CA certificate or chain (PEM). Empty: the CA shipped with the module for production or OT&E is used.',
         ],
         'clid' => [
             'FriendlyName' => 'Client ID',
@@ -74,7 +74,23 @@ function inregistry_GetConfigArray()
     ];
 }
 
+/**
+ * Save Changes of the registrar settings. Throws InvalidConfiguration (WHMCS's
+ * contract); every exception leaves without call arguments in its trace.
+ */
 function inregistry_config_validate($params)
+{
+    try {
+        inregistry_config_check(is_array($params) ? $params : []);
+    } catch (\WHMCS\Exception\Module\InvalidConfiguration $e) {
+        throw \AllsWeb\InRegistry\ok_epp_safeException($e, get_class($e), '', \AllsWeb\InRegistry\ok_epp_paramSecrets($params));
+    } catch (\Throwable $e) {
+        \AllsWeb\InRegistry\ok_epp_modulelog(get_class($e), $e->getMessage(), 'config-error');
+        throw \AllsWeb\InRegistry\ok_epp_safeException($e, \WHMCS\Exception\Module\InvalidConfiguration::class, 'Module error: ', \AllsWeb\InRegistry\ok_epp_paramSecrets($params));
+    }
+}
+
+function inregistry_config_check(array $params)
 {
     $value = function ($key) use ($params) {
         return isset($params[$key]) && is_scalar($params[$key]) ? trim((string) $params[$key]) : '';
@@ -86,6 +102,16 @@ function inregistry_config_validate($params)
     }
     if ($value('pw') === '') {
         throw new \WHMCS\Exception\Module\InvalidConfiguration("Missing IN Registry EPP Password." . $where);
+    }
+    // 1.x defaulted to bare file names; PHP resolves those against the running
+    // script's folder, which is not the same for the admin area and the cron.
+    foreach (['local_cert' => 'Signed Certificate', 'local_pk' => 'Private Key', 'cafile' => 'Registry CA Certificate'] as $key => $label) {
+        $path = $value($key);
+        if ($path !== '' && !preg_match('#^(/|[A-Za-z]:[\\\\/]|\\\\\\\\)#', $path)) {
+            throw new \WHMCS\Exception\Module\InvalidConfiguration(htmlspecialchars("{$label} path \"{$path}\" is relative. PHP reads a relative"
+                . ' path from the folder of the running script, which differs between the admin area and the cron: enter the absolute path,'
+                . ' for example /home/whmcs/epp-certs/' . basename($path) . '.', ENT_QUOTES, 'UTF-8'));
+        }
     }
     if ($value('local_cert') === '' || !is_readable($value('local_cert'))) {
         throw new \WHMCS\Exception\Module\InvalidConfiguration("IN Registry Signed Certificate missing or not readable." . $where);
@@ -99,12 +125,23 @@ function inregistry_config_validate($params)
     if (!preg_match('/^[A-Za-z0-9]{0,4}$/', $value('identityprefix'))) {
         throw new \WHMCS\Exception\Module\InvalidConfiguration("Identity Prefix: at most 4 letters or digits.");
     }
+    // Local checks first: they name the actual problem, where a TLS handshake only fails.
+    $problems = \AllsWeb\InRegistry\ok_epp_certificateProblems($params);
+    if ($problems) {
+        throw new \WHMCS\Exception\Module\InvalidConfiguration(htmlspecialchars(implode(' ', $problems), ENT_QUOTES, 'UTF-8'));
+    }
 
     $con = \AllsWeb\InRegistry\ok_epp_startEppClient($params);
     if (!empty($con->error)) {
         throw new \WHMCS\Exception\Module\InvalidConfiguration($con->error);
     }
     $con->logout();
+    // Saved after a successful login: the transferred-away check may report again.
+    try {
+        \AllsWeb\InRegistry\TransfersAway::reset();
+    } catch (\Throwable $e) {
+        \AllsWeb\InRegistry\ok_epp_modulelog('config', $e->getMessage(), 'config-reset');
+    }
 }
 
 /**
@@ -381,7 +418,7 @@ function inregistry_GetDomainInformation($params)
             $current = \WHMCS\Domain\Registrar\Domain::STATUS_ACTIVE;
         }
 
-        $expiry = \AllsWeb\InRegistry\ok_epp_paidThrough($params, $info);
+        $expiry = \AllsWeb\InRegistry\ok_epp_syncExpiry($params, $info, $domainName);
         $domain = (new \WHMCS\Domain\Registrar\Domain())
             ->setDomain($info['name'] !== '' ? $info['name'] : $domainName)
             ->setNameservers($nameservers)
@@ -404,8 +441,10 @@ function inregistry_GetDomainInformation($params)
         }
         return $domain;
     } catch (\Exception $e) {
-        throw $e;
+        // Thrown to WHMCS without call arguments in the trace (README, Security).
+        throw \AllsWeb\InRegistry\ok_epp_safeException($e, \Exception::class, '', \AllsWeb\InRegistry\ok_epp_paramSecrets($params));
     } catch (\Throwable $e) {
-        throw new \Exception('Module error: ' . $e->getMessage(), 0, $e);
+        \AllsWeb\InRegistry\ok_epp_modulelog(get_class($e), $e->getMessage(), 'module-error');
+        throw \AllsWeb\InRegistry\ok_epp_safeException($e, \Exception::class, 'Module error: ', \AllsWeb\InRegistry\ok_epp_paramSecrets($params));
     }
 }

@@ -43,6 +43,19 @@ class FakeRegistry
     public $greetingOverride = null;
     /** avail attribute values used by domain check: ['true', 'false'] or ['1', '0'] */
     public $availWords = ['true', 'false'];
+    /**
+     * domain:info of a domain another registrar sponsors: 'limited' (RFC 5731
+     * 3.1.2: no authInfo) or '2201' (EPP Technical Operations Guide #20007).
+     */
+    public $foreignInfo = 'limited';
+    /** query of a transfer that ended: 'status' (trnData with the final trStatus) or '2301' (OT&E, December 2026) */
+    public $endedTransferQuery = 'status';
+    /** true: renew ignores curExpDate (a registry that does not apply RFC 5731 3.2.3) */
+    public $ignoreCurExpDate = false;
+    /** answer to a renew with a stale curExpDate: [code, msg, reason]; OT&E measured 2004 without a reason (Dec 2026) */
+    public $staleCurExpDate = [2004, 'Parameter value range error', ''];
+    /** fraction of a second in dates; OT&E sends milliseconds (2027-12-12T07:40:04.269Z) */
+    public static $millis = '.0';
     /** command keys deliberately NOT validated against the XSDs (each use says why) */
     public $schemaExempt = [];
 
@@ -93,12 +106,12 @@ class FakeRegistry
 
     // ------------------------------------------------------------------
 
-    private static function esc($v)
+    protected static function esc($v)
     {
         return htmlspecialchars((string) $v, ENT_XML1 | ENT_QUOTES, 'UTF-8');
     }
 
-    private function respond($code, $msg, $resData = '', $extension = '', $extValue = '', $msgQ = '')
+    protected function respond($code, $msg, $resData = '', $extension = '', $extValue = '', $msgQ = '')
     {
         $e = $this->style === 'alt' ? 'epp:' : '';
         $root = $this->style === 'alt' ? '<epp:epp xmlns:epp="' . self::NS['epp'] . '">' : '<epp xmlns="' . self::NS['epp'] . '">';
@@ -115,7 +128,7 @@ class FakeRegistry
         return $xml;
     }
 
-    private function restyle($xml)
+    protected function restyle($xml)
     {
         if ($this->style === 'alt') {
             $map = ['domain' => 'dm', 'contact' => 'ct', 'host' => 'hs', 'rgp' => 'rg', 'secDNS' => 'sd'];
@@ -132,7 +145,7 @@ class FakeRegistry
         return $xml;
     }
 
-    private function error($code, $msg, $reason = '', $value = '')
+    protected function error($code, $msg, $reason = '', $value = '')
     {
         $ext = '';
         if ($reason !== '' || $value !== '') {
@@ -142,9 +155,9 @@ class FakeRegistry
         return $this->respond($code, $msg, '', '', $ext);
     }
 
-    private static function date($ts)
+    protected static function date($ts)
     {
-        return gmdate('Y-m-d\TH:i:s', $ts) . '.0Z';
+        return gmdate('Y-m-d\TH:i:s', $ts) . self::$millis . 'Z';
     }
 
     // ------------------------------------------------------------------
@@ -196,7 +209,13 @@ class FakeRegistry
                 if (!empty($f['drop'])) {
                     return null;
                 }
-                return $this->error($f['code'], $f['msg'], $f['reason'] ?? '');
+                if (!empty($f['dropAfter'])) {
+                    // The command is carried out, then the connection drops before the answer.
+                    $method = 'on' . ucfirst($verb) . ucfirst($object);
+                    $this->$method($xp, $cmd, $objNode);
+                    return null;
+                }
+                return $this->error($f['code'], $f['msg'], $f['reason'] ?? '', $f['value'] ?? '');
             }
         }
 
@@ -207,13 +226,13 @@ class FakeRegistry
         return $this->$method($xp, $cmd, $objNode);
     }
 
-    private function t(\DOMXPath $xp, $q, $ctx)
+    protected function t(\DOMXPath $xp, $q, $ctx)
     {
         $n = $xp->query($q, $ctx)->item(0);
         return $n ? trim($n->textContent) : '';
     }
 
-    private function all(\DOMXPath $xp, $q, $ctx)
+    protected function all(\DOMXPath $xp, $q, $ctx)
     {
         $out = [];
         foreach ($xp->query($q, $ctx) as $n) {
@@ -224,7 +243,7 @@ class FakeRegistry
 
     // --- session --------------------------------------------------------
 
-    private function onLogin($xp, $cmd)
+    protected function onLogin($xp, $cmd)
     {
         $this->loginPw = $this->t($xp, 'epp:pw', $cmd);
         $this->loginNewPw = $xp->query('epp:newPW', $cmd)->length ? $this->t($xp, 'epp:newPW', $cmd) : null;
@@ -233,7 +252,7 @@ class FakeRegistry
         return $this->respond(1000, 'Command completed successfully');
     }
 
-    private function onLogout()
+    protected function onLogout()
     {
         if ($this->dropOnLogout) {
             return null;
@@ -241,7 +260,7 @@ class FakeRegistry
         return $this->respond(1500, 'Command completed successfully; ending session');
     }
 
-    private function onPoll($xp, $cmd)
+    protected function onPoll($xp, $cmd)
     {
         if ($cmd->getAttribute('op') === 'ack') {
             array_shift($this->pollQueue);
@@ -288,10 +307,27 @@ class FakeRegistry
 
     public function addHost($name, array $addr = [])
     {
-        $this->hosts[strtolower($name)] = ['name' => strtolower($name), 'addr' => $addr];
+        $this->hosts[strtolower($name)] = ['name' => strtolower($name), 'addr' => array_map([self::class, 'registryIp'], $addr)];
     }
 
-    private function onCheckDomain($xp, $cmd, $obj)
+    /**
+     * An address as the registry stores and returns it (OT&E, December 2026):
+     * IPv6 written out in full groups without "::" (2001:db8:0:0:0:0:0:10),
+     * however it was sent; IPv4 as sent.
+     */
+    public static function registryIp($ip)
+    {
+        $ip = trim((string) $ip);
+        $bin = @inet_pton($ip);
+        if ($bin === false || strlen($bin) !== 16) {
+            return $ip;
+        }
+        return implode(':', array_map(function ($group) {
+            return dechex($group);
+        }, array_values(unpack('n8', $bin))));
+    }
+
+    protected function onCheckDomain($xp, $cmd, $obj)
     {
         $cds = '';
         foreach ($this->all($xp, 'domain:name', $obj) as $name) {
@@ -304,7 +340,7 @@ class FakeRegistry
         return $this->respond(1000, 'Command completed successfully', '<domain:chkData xmlns:domain="' . self::NS['domain'] . '">' . $cds . '</domain:chkData>');
     }
 
-    private function onCreateDomain($xp, $cmd, $obj)
+    protected function onCreateDomain($xp, $cmd, $obj)
     {
         $name = strtolower($this->t($xp, 'domain:name', $obj));
         if (isset($this->domains[$name])) {
@@ -342,13 +378,22 @@ class FakeRegistry
             . '<domain:exDate>' . self::date($d['exDate']) . '</domain:exDate></domain:creData>');
     }
 
-    private function onInfoDomain($xp, $cmd, $obj)
+    protected function onInfoDomain($xp, $cmd, $obj)
     {
         $name = strtolower($this->t($xp, 'domain:name', $obj));
         if (!isset($this->domains[$name])) {
             return $this->error(2303, 'Object does not exist');
         }
         $d = $this->domains[$name];
+        $foreign = strcasecmp($d['clID'], $this->clID) !== 0;
+        if ($foreign && $this->foreignInfo === '2201') {
+            return $this->error(2201, 'Authorization error', 'not authorized to access domain object');
+        }
+        // OT&E (Dec 2026): a non-sponsor gets the auth code back only when it sent the right one; a wrong one is 2202.
+        $sentAuth = $xp->query('domain:authInfo/domain:pw', $obj)->length ? $this->t($xp, 'domain:authInfo/domain:pw', $obj) : null;
+        if ($foreign && $sentAuth !== null && $sentAuth !== $d['authInfo']) {
+            return $this->error(2202, 'Invalid authorization information');
+        }
         $x = '<domain:infData xmlns:domain="' . self::NS['domain'] . '">'
             . '<domain:name>' . self::esc($d['name']) . '</domain:name><domain:roid>D' . abs(crc32($name)) . '-IN</domain:roid>';
         foreach ($d['status'] as $s) {
@@ -375,7 +420,7 @@ class FakeRegistry
         $x .= '<domain:clID>' . self::esc($d['clID']) . '</domain:clID><domain:crID>' . self::esc($d['clID']) . '</domain:crID>'
             . '<domain:crDate>' . self::date($d['crDate']) . '</domain:crDate>'
             . '<domain:exDate>' . self::date($d['exDate']) . '</domain:exDate>';
-        if ($d['authInfo'] !== '') {
+        if ($d['authInfo'] !== '' && (!$foreign || $sentAuth !== null)) {
             $x .= '<domain:authInfo><domain:pw>' . self::esc($d['authInfo']) . '</domain:pw></domain:authInfo>';
         }
         $x .= '</domain:infData>';
@@ -390,14 +435,14 @@ class FakeRegistry
         return $this->respond(1000, 'Command completed successfully', $x, $ext);
     }
 
-    private function statusList(array $status)
+    protected function statusList(array $status)
     {
         return array_map(function ($s) {
             return is_array($s) ? $s[0] : $s;
         }, $status);
     }
 
-    private function onUpdateDomain($xp, $cmd, $obj)
+    protected function onUpdateDomain($xp, $cmd, $obj)
     {
         $name = strtolower($this->t($xp, 'domain:name', $obj));
         if (!isset($this->domains[$name])) {
@@ -461,15 +506,15 @@ class FakeRegistry
         return $this->respond(1000, 'Command completed successfully');
     }
 
-    private function onRenewDomain($xp, $cmd, $obj)
+    protected function onRenewDomain($xp, $cmd, $obj)
     {
         $name = strtolower($this->t($xp, 'domain:name', $obj));
         if (!isset($this->domains[$name])) {
             return $this->error(2303, 'Object does not exist');
         }
         $d = $this->domains[$name];
-        if ($this->t($xp, 'domain:curExpDate', $obj) !== gmdate('Y-m-d', $d['exDate'])) {
-            return $this->error(2306, 'Parameter value policy error', 'curExpDate mismatch');
+        if (!$this->ignoreCurExpDate && $this->t($xp, 'domain:curExpDate', $obj) !== gmdate('Y-m-d', $d['exDate'])) {
+            return $this->error($this->staleCurExpDate[0], $this->staleCurExpDate[1], $this->staleCurExpDate[2]);
         }
         $period = (int) $this->t($xp, 'domain:period', $obj);
         $d['exDate'] = strtotime("+{$period} years", $d['exDate']);
@@ -479,7 +524,7 @@ class FakeRegistry
             . '<domain:name>' . self::esc($name) . '</domain:name><domain:exDate>' . self::date($d['exDate']) . '</domain:exDate></domain:renData>');
     }
 
-    private function onDeleteDomain($xp, $cmd, $obj)
+    protected function onDeleteDomain($xp, $cmd, $obj)
     {
         $name = strtolower($this->t($xp, 'domain:name', $obj));
         if (!isset($this->domains[$name])) {
@@ -489,7 +534,7 @@ class FakeRegistry
         return $this->respond(1000, 'Command completed successfully');
     }
 
-    private function onTransferDomain($xp, $cmd, $obj)
+    protected function onTransferDomain($xp, $cmd, $obj)
     {
         $name = strtolower($this->t($xp, 'domain:name', $obj));
         $op = $cmd->getAttribute('op');
@@ -500,6 +545,9 @@ class FakeRegistry
         if (!isset($this->transfers[$name])) {
             return $this->error(2301, 'Object not pending transfer');
         }
+        if ($op === 'query' && $this->endedTransferQuery === '2301' && $this->transfers[$name]['trStatus'] !== 'pending') {
+            return $this->error(2301, 'Object not pending transfer');
+        }
         if ($op === 'cancel') {
             $this->transfers[$name]['trStatus'] = 'clientCancelled';
             return $this->respond(1000, 'Command completed successfully');
@@ -507,7 +555,7 @@ class FakeRegistry
         return $this->respond(1000, 'Command completed successfully', $this->trnData($name));
     }
 
-    private function trnData($name)
+    protected function trnData($name)
     {
         $t = $this->transfers[$name];
         $ex = isset($t['exDate']) && $t['exDate'] ? '<domain:exDate>' . self::date($t['exDate']) . '</domain:exDate>' : '';
@@ -519,7 +567,7 @@ class FakeRegistry
 
     // --- contact --------------------------------------------------------
 
-    private function onCheckContact($xp, $cmd, $obj)
+    protected function onCheckContact($xp, $cmd, $obj)
     {
         $cds = '';
         foreach ($this->all($xp, 'contact:id', $obj) as $id) {
@@ -529,7 +577,7 @@ class FakeRegistry
         return $this->respond(1000, 'Command completed successfully', '<contact:chkData xmlns:contact="' . self::NS['contact'] . '">' . $cds . '</contact:chkData>');
     }
 
-    private function contactFrom($xp, $node)
+    protected function contactFrom($xp, $node)
     {
         $postal = [];
         foreach ($xp->query('contact:postalInfo', $node) as $p) {
@@ -552,28 +600,52 @@ class FakeRegistry
         ];
     }
 
-    private function onCreateContact($xp, $cmd, $obj)
+    /**
+     * EPP Technical Operations Guide, message #10007 (EPP 2005): the "int"
+     * postal info must be printable ASCII only. Returns an error response or null.
+     */
+    protected function nonAsciiIntPostal($xp, $node)
+    {
+        foreach ($xp->query('contact:postalInfo[@type="int"]', $node) as $p) {
+            if (preg_match('/[^\x20-\x7E]/', $p->textContent)) {
+                return $this->error(2005, 'Parameter value syntax error', 'postalInfo (int): string contains non-ASCII characters');
+            }
+        }
+        return null;
+    }
+
+    protected function onCreateContact($xp, $cmd, $obj)
     {
         $id = $this->t($xp, 'contact:id', $obj);
         if (isset($this->contacts[$id])) {
             return $this->error(2302, 'Object exists');
+        }
+        if ($error = $this->nonAsciiIntPostal($xp, $obj)) {
+            return $error;
         }
         $this->addContact($id, $this->contactFrom($xp, $obj));
         return $this->respond(1000, 'Command completed successfully', '<contact:creData xmlns:contact="' . self::NS['contact'] . '">'
             . '<contact:id>' . self::esc($id) . '</contact:id><contact:crDate>2026-11-14T10:00:00.0Z</contact:crDate></contact:creData>');
     }
 
-    private function onUpdateContact($xp, $cmd, $obj)
+    protected function onUpdateContact($xp, $cmd, $obj)
     {
         $id = $this->t($xp, 'contact:id', $obj);
         if (!isset($this->contacts[$id])) {
             return $this->error(2303, 'Object does not exist');
         }
         $chg = $xp->query('contact:chg', $obj)->item(0);
+        if ($error = $this->nonAsciiIntPostal($xp, $chg)) {
+            return $error;
+        }
         $new = $this->contactFrom($xp, $chg);
         $c = $this->contacts[$id];
-        if ($new['postal']) {
-            $c['postal'] = $new['postal'];
+        // RFC 5733: a changed postal info replaces the stored one of the same type only.
+        foreach ($new['postal'] as $p) {
+            $c['postal'] = array_values(array_filter($c['postal'], function ($old) use ($p) {
+                return $old['type'] !== $p['type'];
+            }));
+            $c['postal'][] = $p;
         }
         foreach (['voice', 'fax', 'email'] as $k) {
             if ($xp->query('contact:' . $k, $chg)->length) {
@@ -584,7 +656,7 @@ class FakeRegistry
         return $this->respond(1000, 'Command completed successfully');
     }
 
-    private function onDeleteContact($xp, $cmd, $obj)
+    protected function onDeleteContact($xp, $cmd, $obj)
     {
         $id = $this->t($xp, 'contact:id', $obj);
         if (!isset($this->contacts[$id])) {
@@ -594,7 +666,7 @@ class FakeRegistry
         return $this->respond(1000, 'Command completed successfully');
     }
 
-    private function onInfoContact($xp, $cmd, $obj)
+    protected function onInfoContact($xp, $cmd, $obj)
     {
         $id = $this->t($xp, 'contact:id', $obj);
         if (!isset($this->contacts[$id])) {
@@ -642,7 +714,7 @@ class FakeRegistry
 
     // --- host -----------------------------------------------------------
 
-    private function onCheckHost($xp, $cmd, $obj)
+    protected function onCheckHost($xp, $cmd, $obj)
     {
         $cds = '';
         foreach ($this->all($xp, 'host:name', $obj) as $name) {
@@ -652,7 +724,7 @@ class FakeRegistry
         return $this->respond(1000, 'Command completed successfully', '<host:chkData xmlns:host="' . self::NS['host'] . '">' . $cds . '</host:chkData>');
     }
 
-    private function onCreateHost($xp, $cmd, $obj)
+    protected function onCreateHost($xp, $cmd, $obj)
     {
         $name = strtolower($this->t($xp, 'host:name', $obj));
         if (isset($this->hosts[$name])) {
@@ -663,7 +735,7 @@ class FakeRegistry
             . '<host:name>' . self::esc($name) . '</host:name><host:crDate>2026-11-14T10:00:00.0Z</host:crDate></host:creData>');
     }
 
-    private function onInfoHost($xp, $cmd, $obj)
+    protected function onInfoHost($xp, $cmd, $obj)
     {
         $name = strtolower($this->t($xp, 'host:name', $obj));
         if (!isset($this->hosts[$name])) {
@@ -679,18 +751,32 @@ class FakeRegistry
         return $this->respond(1000, 'Command completed successfully', $x);
     }
 
-    private function onUpdateHost($xp, $cmd, $obj)
+    protected function onUpdateHost($xp, $cmd, $obj)
     {
         $name = strtolower($this->t($xp, 'host:name', $obj));
         if (!isset($this->hosts[$name])) {
             return $this->error(2303, 'Object does not exist');
         }
-        $addr = array_values(array_diff($this->hosts[$name]['addr'], $this->all($xp, 'host:rem/host:addr', $obj)));
-        $this->hosts[$name]['addr'] = array_merge($addr, $this->all($xp, 'host:add/host:addr', $obj));
+        // Strict, like a registry that compares the text: a removal must name a stored address exactly.
+        $addr = $this->hosts[$name]['addr'];
+        foreach ($this->all($xp, 'host:rem/host:addr', $obj) as $a) {
+            $i = array_search($a, $addr, true);
+            if ($i === false) {
+                return $this->error(2306, 'Parameter value policy error', "address {$a} not associated");
+            }
+            array_splice($addr, $i, 1);
+        }
+        foreach ($this->all($xp, 'host:add/host:addr', $obj) as $a) {
+            if (in_array(self::registryIp($a), $addr, true)) {
+                return $this->error(2302, 'Object exists', "address {$a} already associated");
+            }
+            $addr[] = self::registryIp($a);
+        }
+        $this->hosts[$name]['addr'] = $addr;
         return $this->respond(1000, 'Command completed successfully');
     }
 
-    private function onDeleteHost($xp, $cmd, $obj)
+    protected function onDeleteHost($xp, $cmd, $obj)
     {
         $name = strtolower($this->t($xp, 'host:name', $obj));
         if (!isset($this->hosts[$name])) {

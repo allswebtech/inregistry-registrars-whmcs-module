@@ -27,6 +27,7 @@ require MODULE_DIR . '/inregistry.php';
 require __DIR__ . '/lib/Schema.php';
 require __DIR__ . '/lib/FakeRegistry.php';
 require __DIR__ . '/lib/ScriptedEppClient.php';
+require __DIR__ . '/lib/Certs.php';
 
 final class AssertionFailed extends \Exception
 {
@@ -50,8 +51,20 @@ function test($name, callable $fn)
     $GLOBALS['__modulelog'] = [];
     $GLOBALS['__clients'] = [];
     \WHMCS\Database\Capsule::$tables = [];
+    \WHMCS\Database\Capsule::$schemas = [];
+    \WHMCS\Database\Capsule::$failCreate = null;
+    \WHMCS\Database\Capsule::$failAlter = null;
+    \WHMCS\Database\Capsule::$beforeCreate = null;
+    \WHMCS\Database\Capsule::$failTable = [];
+    FakeRegistry::$millis = '.0';
     ClientFactory::$factory = null;
     \AllsWeb\InRegistry\WhmcsExpiry::$resolver = null;
+    if (class_exists('\AllsWeb\InRegistry\WebRoots')) {
+        \AllsWeb\InRegistry\WebRoots::$roots = ['/nonexistent-web-root'];
+    }
+    if (class_exists('\AllsWeb\InRegistry\Area')) {
+        \AllsWeb\InRegistry\Area::$admin = null;
+    }
     $_REQUEST = [];
     try {
         $fn();

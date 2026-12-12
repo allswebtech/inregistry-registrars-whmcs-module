@@ -105,3 +105,170 @@ test('errors: module log masks passwords and auth codes, keeps domain:clID', fun
     $masked = \AllsWeb\InRegistry\ok_epp_maskXml('<login><clID>R</clID><pw>a</pw><newPW>b</newPW></login><x:pw a="1">c</x:pw><loginSec:pw>long-password-xx</loginSec:pw><loginSec:newPW>n</loginSec:newPW><pw>[LOGIN-SECURITY]</pw>');
     eq('<login><clID>***</clID><pw>***</pw><newPW>***</newPW></login><x:pw a="1">***</x:pw><loginSec:pw>***</loginSec:pw><loginSec:newPW>***</loginSec:newPW><pw>[LOGIN-SECURITY]</pw>', $masked[0]);
 });
+
+test('errors: auth codes never reach an error message, however the registry echoes them', function () {
+    $code = 'Tr$1\\2&<x>';
+    $domainNs = 'urn:ietf:params:xml:ns:domain-1.0';
+    $cases = [
+        'value: nested authInfo/pw' => ['value' => '<domain:authInfo xmlns:domain="' . $domainNs . '"><domain:pw>' . htmlspecialchars($code, ENT_XML1) . '</domain:pw></domain:authInfo>', 'reason' => 'bad auth'],
+        'reason quotes the code' => ['reason' => 'authInfo ' . $code . ' is not valid'],
+        'reason quotes it XML-escaped' => ['reason' => 'authInfo ' . htmlspecialchars($code, ENT_XML1 | ENT_QUOTES) . ' is not valid'],
+    ];
+    foreach ($cases as $name => $failure) {
+        $r = fake();
+        $r->failures['transfer:domain'] = ['code' => 2202, 'msg' => 'Invalid authorization information'] + $failure;
+        $res = inregistry_TransferDomain(params(['sld' => 'other', 'domainname' => 'other.in', 'transfersecret' => $code]));
+        contains('Invalid authorization information', $res['error'], $name);
+        contains('(EPP 2202)', $res['error'], $name);
+        foreach ([$code, htmlspecialchars($code, ENT_XML1 | ENT_QUOTES), 'Tr$1'] as $form) {
+            notContains($form, $res['error'], "{$name}: " . $form);
+        }
+    }
+
+    // The same for domain:info with an auth code, at the client level.
+    $r = new FakeRegistry();
+    $r->failures['info:domain'] = ['code' => 2202, 'msg' => 'Invalid authorization information', 'reason' => 'wrong code Secret-Code-77'];
+    $c = client($r);
+    $e = throws(function () use ($c) {
+        $c->domainInfo('example.in', 'Secret-Code-77');
+    }, \AllsWeb\InRegistry\EppException::class, 'Invalid authorization information');
+    notContains('Secret-Code-77', $e->getMessage());
+});
+
+test('errors: in the client area a failed connection shows a generic line; details go to the Module Log', function () {
+    // A real connection failure (127.0.0.1:9 is closed) with a certificate problem in the details.
+    \AllsWeb\InRegistry\ClientFactory::$factory = function () {
+        return new \AllsWeb\InRegistry\EppClient([
+            'host' => '127.0.0.1', 'port' => 9, 'identityprefix' => 'T', 'connect_timeout' => 5, 'timeout' => 5,
+            'local_cert' => Certs::path('cert'), 'local_pk' => Certs::path('key2'), 'passphrase' => '',
+            'cafile' => Certs::path('ca'), 'cafile_default' => '',
+        ]);
+    };
+    \AllsWeb\InRegistry\Area::$admin = false;
+    foreach (['GetNameservers', 'GetRegistrarLock', 'GetContactDetails', 'GetEPPCode', 'SaveNameservers'] as $fn) {
+        $GLOBALS['__modulelog'] = [];
+        $res = call_user_func('inregistry_' . $fn, params());
+        eq('The domain registry cannot be reached right now. Please try again later.', $res['error'] ?? null, $fn);
+        $logged = implode("\n", array_column($GLOBALS['__modulelog'], 'response'));
+        contains('Could not connect to tls://127.0.0.1:9', $logged, $fn . ': details in the Module Log');
+        contains('Private Key does not belong', $logged, $fn);
+    }
+    $e = throws(function () {
+        inregistry_GetDomainInformation(params());
+    }, \Exception::class);
+    eq('The domain registry cannot be reached right now. Please try again later.', $e->getMessage());
+
+    // PHP errors as well.
+    \AllsWeb\InRegistry\ClientFactory::$factory = function () {
+        throw new \TypeError('boom in /var/www/whmcs/modules/x.php');
+    };
+    $res = inregistry_GetNameservers(params());
+    notContains('/var/www', $res['error']);
+    contains('try again later', $res['error']);
+
+    // Registry answers (an EPP result) stay as they are: they tell the client what to change.
+    $r = fake();
+    $r->failures['info:domain'] = ['code' => 2303, 'msg' => 'Object does not exist'];
+    eq(['error' => 'Object does not exist (EPP 2303)'], inregistry_GetNameservers(params()));
+
+    // Admin area and cron: the full text.
+    \AllsWeb\InRegistry\Area::$admin = true;
+    \AllsWeb\InRegistry\ClientFactory::$factory = function () {
+        return new \AllsWeb\InRegistry\EppClient([
+            'host' => '127.0.0.1', 'port' => 9, 'identityprefix' => 'T', 'connect_timeout' => 5, 'timeout' => 5,
+            'local_cert' => '', 'local_pk' => '', 'passphrase' => '', 'cafile' => Certs::path('ca'), 'cafile_default' => '',
+        ]);
+    };
+    contains('Could not connect to tls://127.0.0.1:9', inregistry_GetNameservers(params())['error']);
+});
+
+/** Everything an error log or activity log could print of $e: text, traces with full arguments, previous ones. */
+function exceptionDump(\Throwable $e)
+{
+    $out = '';
+    for ($x = $e; $x !== null; $x = $x->getPrevious()) {
+        $out .= (string) $x . "\n";
+        foreach ($x->getTrace() as $frame) {
+            $out .= print_r($frame['args'] ?? [], true) . var_export(array_map(function ($a) {
+                return is_object($a) ? get_class($a) : $a;
+            }, $frame['args'] ?? []), true);
+        }
+    }
+    return $out;
+}
+
+test('errors: no secret in the trace of an exception that leaves the module (zend.exception_ignore_args=0)', function () {
+    $previous = ini_set('zend.exception_ignore_args', '0');
+    try {
+        $secrets = ['pw' => 'Trace-Pw-77-zz', 'passphrase' => 'Trace-Pass-Phrase-88', 'transfersecret' => 'Trace-Auth-Code-99'];
+        $p = params($secrets);
+        $cases = [];
+        $moduleRegistry = function () {
+            $r = new FakeRegistry();
+            $r->addContact('CON1');
+            $r->addDomain('example.in', ['exDate' => strtotime('2099-06-30 10:00:00 UTC')]);
+            return fake($r);
+        };
+
+        // The domain page (GetDomainInformation throws by the WHMCS contract): a registry error ...
+        $cases['domain page, registry error'] = function () use ($p, $moduleRegistry) {
+            $r = $moduleRegistry();
+            $r->failures['info:domain'] = ['code' => 2303, 'msg' => 'Object does not exist'];
+            inregistry_GetDomainInformation($p);
+        };
+        // ... the module table failing inside the session ...
+        $cases['domain page, table cannot be created'] = function () use ($p, $moduleRegistry) {
+            $moduleRegistry();
+            \WHMCS\Database\Capsule::$failCreate = new \RuntimeException('CREATE command denied');
+            inregistry_GetDomainInformation($p);
+        };
+        // ... and a PHP error after the session (the previous exception carries the deep frames).
+        $cases['domain page, PHP error'] = function () use ($p, $moduleRegistry) {
+            $moduleRegistry();
+            \AllsWeb\InRegistry\ModuleTable::ensure();
+            \AllsWeb\InRegistry\WhmcsExpiry::$resolver = function () {
+                return '2098-06-30'; // the registry is a year further: the renewal records are read
+            };
+            \WHMCS\Database\Capsule::$failTable['mod_inregistry'] = new \Error('database gone');
+            inregistry_GetDomainInformation($p);
+        };
+        // Save Changes: a refused login, a certificate problem, a PHP error.
+        $valid = ['clid' => 'REGISTRAR1', 'local_cert' => Certs::path('cert'), 'local_pk' => Certs::path('encKey'), 'cafile' => '', 'identityprefix' => 'AB12', 'pw' => $secrets['pw']];
+        $cases['Save Changes, login refused'] = function () use ($valid) {
+            $r = fake();
+            $r->failures['login'] = ['code' => 2200, 'msg' => 'Authentication error'];
+            inregistry_config_validate($valid + ['passphrase' => 'secret-pass']);
+        };
+        $cases['Save Changes, wrong pass phrase'] = function () use ($valid, $secrets) {
+            fake();
+            inregistry_config_validate($valid + ['passphrase' => $secrets['passphrase']]);
+        };
+        $cases['Save Changes, PHP error'] = function () use ($valid) {
+            \AllsWeb\InRegistry\ClientFactory::$factory = function () {
+                throw new \TypeError('boom');
+            };
+            \WHMCS\Database\Capsule::$failTable['mod_inregistry'] = new \Error('database gone');
+            inregistry_config_validate($valid + ['passphrase' => 'secret-pass']);
+        };
+        foreach ($cases as $name => $fn) {
+            \WHMCS\Database\Capsule::$tables = [];
+            \WHMCS\Database\Capsule::$schemas = [];
+            \WHMCS\Database\Capsule::$failTable = [];
+            $e = null;
+            try {
+                $fn();
+            } catch (\Throwable $caught) {
+                $e = $caught;
+            }
+            ok($e !== null, "{$name}: an exception reaches WHMCS");
+            ok(!$e instanceof \Error || strpos($e->getMessage(), 'undefined function') === false, "{$name}: the case ran: " . $e->getMessage());
+            $dump = exceptionDump($e);
+            foreach ($secrets + ['pass phrase of the test key' => 'secret-pass'] as $what => $secret) {
+                notContains($secret, $dump, "{$name}: {$what}");
+                notContains(substr($secret, 0, 15), $dump, "{$name}: {$what} (15-character trace form)");
+            }
+        }
+    } finally {
+        ini_set('zend.exception_ignore_args', $previous === false ? '1' : $previous);
+    }
+});

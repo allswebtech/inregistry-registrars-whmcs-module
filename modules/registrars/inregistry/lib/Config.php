@@ -2,8 +2,23 @@
 
 namespace AllsWeb\InRegistry;
 
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const MODULE = 'inregistry';
+
+/**
+ * CAs that issue the EPP server certificates ("TRS Production Server Root CA
+ * 2026" and "TRS OT&E Server Root CA 2026", both valid to 4 March 2031). Used
+ * to verify the registry when the Registry CA Certificate setting is empty.
+ */
+const BUNDLED_CA_PRODUCTION = __DIR__ . '/registry-ca-production.pem';
+const BUNDLED_CA_OTE = __DIR__ . '/registry-ca-ote.pem';
+
+/**
+ * An empty folder given to TLS as 'capath'. Without it PHP adds the folder of
+ * openssl.capath in php.ini to the trusted CAs even when 'cafile' is set, and a
+ * server any of those CAs vouches for would receive the EPP password.
+ */
+const TRUSTED_CAPATH = __DIR__ . '/capath';
 
 require_once __DIR__ . '/Helper.php';
 require_once __DIR__ . '/EppClient.php';
@@ -18,14 +33,18 @@ function ok_epp_buildConfig(array $config)
         $crypto |= STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
     }
 
+    $ote = !empty($config['TestMode']);
+
     return [
-        'host' => !empty($config['TestMode']) ? 'epp.ote.nixiregistry.in' : 'epp.nixiregistry.in',
+        'host' => $ote ? 'epp.ote.nixiregistry.in' : 'epp.nixiregistry.in',
         'port' => 700, // IANA-assigned EPP port (RFC 5734)
         'crypto_method' => $crypto,
         'local_cert' => trim((string) ($config['local_cert'] ?? '')),
         'local_pk' => trim((string) ($config['local_pk'] ?? '')),
         'passphrase' => (string) ($config['passphrase'] ?? ''),
         'cafile' => trim((string) ($config['cafile'] ?? '')),
+        // Used when 'cafile' is empty.
+        'cafile_default' => $ote ? BUNDLED_CA_OTE : BUNDLED_CA_PRODUCTION,
         'identityprefix' => (string) ($config['identityprefix'] ?? ''),
         'connect_timeout' => 30,
         'timeout' => 60,
@@ -156,6 +175,39 @@ function ok_epp_maskXml($xml)
 }
 
 /**
+ * Every written form of the given secrets (as is, WHMCS-decoded, XML-escaped),
+ * longest first, for masking. Values under 4 characters are left alone.
+ */
+function ok_epp_secretForms(array $secrets)
+{
+    $forms = [];
+    foreach ($secrets as $secret) {
+        $secret = (string) $secret;
+        if (strlen($secret) < 4) {
+            continue;
+        }
+        $decoded = ok_epp_decodeWhmcs($secret);
+        foreach ([$secret, $decoded, ok_epp_xmlEscape($secret), ok_epp_xmlEscape($decoded), htmlspecialchars($decoded, ENT_QUOTES, 'UTF-8')] as $form) {
+            if (strlen($form) >= 4) {
+                $forms[] = $form;
+            }
+        }
+    }
+    $forms = array_values(array_unique($forms));
+    usort($forms, function ($a, $b) {
+        return strlen($b) - strlen($a);
+    });
+    return $forms;
+}
+
+/** $text with every form of $secrets replaced by ***. */
+function ok_epp_maskSecrets($text, array $secrets)
+{
+    $forms = ok_epp_secretForms($secrets);
+    return $forms ? str_replace($forms, '***', (string) $text) : (string) $text;
+}
+
+/**
  * The only log of this module: WHMCS module log (Utilities > Logs > Module Log).
  */
 function ok_epp_modulelog($send, $responsedata, $action, array $secrets = [])
@@ -170,23 +222,7 @@ function ok_epp_modulelog($send, $responsedata, $action, array $secrets = [])
     list($sendMasked, $s1) = ok_epp_maskXml($send);
     list($respMasked, $s2) = ok_epp_maskXml($responsedata);
 
-    $replace = [];
-    foreach (array_merge($secrets, $s1, $s2) as $secret) {
-        $secret = (string) $secret;
-        if (strlen($secret) < 4) {
-            continue;
-        }
-        $replace[] = $secret;
-        $decoded = ok_epp_decodeWhmcs($secret);
-        if ($decoded !== $secret && strlen($decoded) >= 4) {
-            $replace[] = $decoded;
-        }
-        $encoded = ok_epp_xmlEscape($secret);
-        if ($encoded !== $secret && $encoded !== '') {
-            $replace[] = $encoded;
-        }
-    }
-    $replace = array_values(array_unique($replace));
+    $replace = ok_epp_secretForms(array_merge($secrets, $s1, $s2));
 
     // Belt and braces: also strip any literal occurrence of a known secret.
     if ($replace) {

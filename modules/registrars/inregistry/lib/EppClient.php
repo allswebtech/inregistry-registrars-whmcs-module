@@ -11,6 +11,14 @@ class EppException extends \Exception
 }
 
 /**
+ * The connection could not be set up (TLS, certificate files, CA). Its text
+ * names local paths and certificate details: admins and the Module Log only.
+ */
+class ConnectionException extends EppException
+{
+}
+
+/**
  * A parsed EPP document. Queries use fixed prefixes bound to namespace URIs,
  * so parsing does not depend on the prefixes (or default namespace) the
  * server chose.
@@ -224,44 +232,7 @@ class EppClient
     {
         $host = (string) $this->getConfig('host');
         $port = (int) $this->getConfig('port', 700);
-
-        $crypto = STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT;
-        if (defined('STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT')) {
-            $crypto |= STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
-        }
-
-        $ssl = [
-            'peer_name' => $host,
-            'SNI_enabled' => true,
-            'disable_compression' => true,
-            'crypto_method' => (int) $this->getConfig('crypto_method', $crypto),
-        ];
-
-        $cert = trim((string) $this->getConfig('local_cert', ''));
-        $key = trim((string) $this->getConfig('local_pk', ''));
-        $passphrase = (string) $this->getConfig('passphrase', '');
-        if ($cert !== '') {
-            $ssl['local_cert'] = $cert;
-        }
-        if ($key !== '') {
-            $ssl['local_pk'] = $key;
-        }
-        if ($passphrase !== '') {
-            $ssl['passphrase'] = $passphrase;
-        }
-
-        // The registry uses a private CA: verify only when its CA file is configured.
-        $cafile = trim((string) $this->getConfig('cafile', ''));
-        if ($cafile !== '' && is_readable($cafile)) {
-            $ssl['verify_peer'] = true;
-            $ssl['verify_peer_name'] = true;
-            $ssl['allow_self_signed'] = false;
-            $ssl['cafile'] = $cafile;
-        } else {
-            $ssl['verify_peer'] = false;
-            $ssl['verify_peer_name'] = false;
-            $ssl['allow_self_signed'] = true;
-        }
+        $ssl = $this->sslOptions();
 
         $target = "tls://{$host}:{$port}";
         $context = stream_context_create(['ssl' => $ssl]);
@@ -294,13 +265,96 @@ class EppClient
                     $clean[] = $reason;
                 }
             }
-            throw new EppException(
+            throw new ConnectionException(
                 "Could not connect to {$target}" . ($clean ? ': ' . implode('; ', $clean) : '') . " (error {$errno})"
+                . $this->connectFailureHint($ssl, $clean)
             );
         }
 
         stream_set_timeout($socket, (int) $this->getConfig('timeout', 60));
         return $socket;
+    }
+
+    /** What to do about a failed connection, from the TLS reasons (and the local certificate files). */
+    protected function connectFailureHint(array $ssl, array $reasons)
+    {
+        $hint = '';
+        $problems = ok_epp_certificateProblems([
+            'local_cert' => $this->getConfig('local_cert', ''),
+            'local_pk' => $this->getConfig('local_pk', ''),
+            'passphrase' => $this->getConfig('passphrase', ''),
+            'cafile' => $this->getConfig('cafile', ''),
+        ], null, false);
+        if ($problems) {
+            $hint .= ' ' . implode(' ', $problems);
+        }
+        $text = implode(' ', $reasons);
+        if (!empty($ssl['verify_peer']) && preg_match('/certificate verify failed|unable to get (local )?issuer|self[- ]signed certificate|hostname mismatch|did not match expected CN|peer certificate/i', $text)) {
+            $names = [BUNDLED_CA_PRODUCTION => 'TRS Production Server Root CA 2026', BUNDLED_CA_OTE => 'TRS OT&E Server Root CA 2026'];
+            $source = isset($names[$ssl['cafile']])
+                ? 'the CA shipped with the module (' . $names[$ssl['cafile']] . ')'
+                : 'the Registry CA Certificate file';
+            $hint .= " The registry's server certificate could not be verified with {$source}."
+                . ' If the registry has given you a new CA certificate, set Registry CA Certificate to that file.';
+        }
+        return $hint;
+    }
+
+    /** The 'ssl' stream context options of the registry connection. */
+    protected function sslOptions()
+    {
+        $host = (string) $this->getConfig('host');
+        $crypto = STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT;
+        if (defined('STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT')) {
+            $crypto |= STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
+        }
+
+        $ssl = [
+            'peer_name' => $host,
+            'SNI_enabled' => true,
+            'disable_compression' => true,
+            'crypto_method' => (int) $this->getConfig('crypto_method', $crypto),
+        ];
+
+        $cert = trim((string) $this->getConfig('local_cert', ''));
+        $key = trim((string) $this->getConfig('local_pk', ''));
+        $passphrase = (string) $this->getConfig('passphrase', '');
+        if ($cert !== '') {
+            $ssl['local_cert'] = $cert;
+        }
+        if ($key !== '') {
+            $ssl['local_pk'] = $key;
+        }
+        if ($passphrase !== '') {
+            $ssl['passphrase'] = $passphrase;
+        }
+
+        // The registry uses a private CA: the configured CA file, else the CA
+        // shipped for the environment. Without a readable CA file the module
+        // does not connect: the password never goes to an unverified server.
+        $cafile = trim((string) $this->getConfig('cafile', ''));
+        $default = trim((string) $this->getConfig('cafile_default', ''));
+        if ($cafile === '' && $default !== '') {
+            if (!is_readable($default)) {
+                throw new ConnectionException('The registry CA file shipped with the module (lib/' . basename($default) . ') is missing or not readable: copy the complete module folder, or set Registry CA Certificate.');
+            }
+            $cafile = $default;
+        } elseif ($cafile !== '' && !is_readable($cafile)) {
+            throw new ConnectionException("Registry CA Certificate {$cafile} is not readable by PHP: fix the path or the file permissions.");
+        }
+        if ($cafile === '') {
+            throw new ConnectionException('Not connecting: the registry server is not verified without a CA file. Set Registry CA Certificate to the CA file the registry gives you.');
+        }
+        // Only this CA file: an empty capath keeps php.ini's openssl.capath out.
+        if (!is_dir(TRUSTED_CAPATH)) {
+            throw new ConnectionException('The folder lib/capath of the module is missing: copy the complete module folder.');
+        }
+        $ssl['verify_peer'] = true;
+        $ssl['verify_peer_name'] = true;
+        $ssl['allow_self_signed'] = false;
+        $ssl['cafile'] = $cafile;
+        $ssl['capath'] = TRUSTED_CAPATH;
+        return $ssl;
     }
 
     /** Reads at most $length bytes; returns a non-empty string or throws. */
@@ -512,15 +566,16 @@ class EppClient
             }
             $details = $res->texts('epp:extValue/epp:reason', $result);
             foreach ($res->nodes('epp:value | epp:extValue/epp:value', $result) as $value) {
-                $first = null;
-                foreach ($value->childNodes as $child) {
-                    if ($child instanceof \DOMElement) {
-                        $first = $child;
+                // Never echo a secret: skip a value that holds a pw/newPW/authInfo at any depth.
+                $secretInside = false;
+                foreach ($value->getElementsByTagName('*') as $child) {
+                    if (in_array($child->localName, ['pw', 'newPW', 'authInfo'], true)) {
+                        $secretInside = true;
                         break;
                     }
                 }
-                if ($first !== null && in_array($first->localName, ['pw', 'newPW'], true)) {
-                    continue; // never echo secrets into an error message
+                if ($secretInside) {
+                    continue;
                 }
                 $text = trim(preg_replace('/\s+/', ' ', $value->textContent));
                 if ($text !== '') {
@@ -535,7 +590,9 @@ class EppClient
             $errors[] = $msg . ($details ? ': ' . implode('; ', $details) : '') . " (EPP {$code})";
         }
         if ($errors) {
-            throw new EppException(implode(' | ', $errors), $errorCode);
+            // A registry may quote what it was sent: mask every password and auth code of the command.
+            $sent = ok_epp_maskXml($xml)[1];
+            throw new EppException(ok_epp_maskSecrets(implode(' | ', $errors), array_merge($this->secrets, $sent)), $errorCode);
         }
 
         $first = $results[0];
@@ -607,7 +664,15 @@ class EppClient
             'extension' => $extension,
         ]);
 
-        $this->request($xml, 'login');
+        try {
+            $this->request($xml, 'login');
+        } catch (EppException $e) {
+            if (!$loginSec && ($pwLong || $newLong)) {
+                throw new EppException($e->getMessage() . ' The password is longer than 16 characters, and the registry does not offer'
+                    . ' the Login Security extension (RFC 8807) that longer passwords need: use a password of 6 to 16 characters.', $e->getCode(), $e);
+            }
+            throw $e;
+        }
         $this->isLogined = true;
         $this->loginExtensions = $extensions;
         return true;
@@ -1350,6 +1415,19 @@ class EppClient
 
         $type = $get('postalInfo_type') !== '' ? $get('postalInfo_type') : $get('type');
         $values['type'] = in_array($type, ['int', 'loc'], true) ? $type : 'int';
+
+        // The "int" postal info must be printable ASCII; the registry answers
+        // anything else with a bare 2005 (EPP Technical Operations Guide #10007).
+        if ($values['type'] === 'int') {
+            $fields = ['name' => 'name', 'org' => 'organisation', 'street1' => 'address', 'street2' => 'address', 'street3' => 'address',
+                'city' => 'city', 'sp' => 'state', 'pc' => 'postcode'];
+            foreach ($fields as $key => $label) {
+                if (preg_match('/[^\x20-\x7E]/u', $values[$key], $m)) {
+                    throw new EppException('The registry accepts only English letters, digits and ASCII punctuation in contact details:'
+                        . " change the {$label} ({$m[0]} in \"{$values[$key]}\").");
+                }
+            }
+        }
         return $values;
     }
 

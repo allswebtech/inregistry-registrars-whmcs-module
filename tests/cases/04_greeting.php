@@ -125,3 +125,26 @@ test('loginSec: long new password, and long password without loginSec is refused
     eq(0, xp(lastCommand($r, 'login'))->query('//epp:extension')->length);
     $c->logout();
 });
+
+test('loginSec: a refused login with a password over 16 characters says why when loginSec is not offered', function () {
+    // The production greeting (December 2026) offers no loginSec extension.
+    $r = new FakeRegistry();
+    $r->extURIs = [SECDNS, RGP];
+    $r->schemaExempt = ['login'];
+    $r->failures['login'] = ['code' => 2001, 'msg' => 'Command syntax error'];
+    $c = new ScriptedEppClient(\AllsWeb\InRegistry\ok_epp_buildConfig(params()), $r);
+    $e = throws(function () use ($c) {
+        $c->login('REGISTRAR1', str_repeat('p', 17));
+    }, \AllsWeb\InRegistry\EppException::class, 'Command syntax error (EPP 2001)');
+    contains('longer than 16 characters', $e->getMessage());
+    contains('does not offer', $e->getMessage());
+    eq(2001, $e->getCode());
+    notContains(str_repeat('p', 17), $e->getMessage());
+
+    // A short password gets the registry's message only.
+    $r->failures['login'] = ['code' => 2200, 'msg' => 'Authentication error'];
+    $e = throws(function () use ($r) {
+        (new ScriptedEppClient(\AllsWeb\InRegistry\ok_epp_buildConfig(params()), $r))->login('REGISTRAR1', 'short-pw1');
+    }, \AllsWeb\InRegistry\EppException::class);
+    eq('Authentication error (EPP 2200)', $e->getMessage());
+});

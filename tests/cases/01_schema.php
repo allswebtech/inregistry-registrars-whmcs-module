@@ -7,7 +7,7 @@ namespace AllsWeb\InRegistry\Tests;
 // A schema error fails the test.
 
 const NASTY = [
-    'firstname' => "José \\1 Ñúñez \$1",
+    'firstname' => "Jose \\1 Nunez \$1",
     'lastname' => '"Q" O\'Brien',
     'companyname' => 'Rao & Sons <Pvt> $1 \\2',
     'address1' => 'Flat #3, "Shanti" <Kunj> & Co',
@@ -148,7 +148,7 @@ test('schema: contact check/info/create/update/delete with nasty values', functi
     $created = $c->contactCreate('abcd_x1', NASTY);
     eq('ABCD_X1', $created['contact']['id']);
     $stored = $r->contacts['ABCD_X1'];
-    eq('José \\1 Ñúñez $1 "Q" O\'Brien', $stored['postal'][0]['name']);
+    eq('Jose \\1 Nunez $1 "Q" O\'Brien', $stored['postal'][0]['name']);
     eq('Rao & Sons <Pvt> $1 \\2', $stored['postal'][0]['org']);
     eq(['Flat #3, "Shanti" <Kunj> & Co', 'Near $0 temple'], $stored['postal'][0]['street']);
     eq('Pune $1', $stored['postal'][0]['city']);
@@ -215,12 +215,12 @@ test('schema: host check/info/create/update/delete, poll req/ack', function () {
     $check = $c->hostCheck(['ns1.example.in', 'ns2.example.in']);
     eq([true, true], array_column($check['host'], 'avail'));
     $c->hostCreate('ns1.example.in', ['192.0.2.1', '2001:db8::1', 'not-an-ip']);
-    eq(['192.0.2.1', '2001:db8::1'], $r->hosts['ns1.example.in']['addr']);
+    eq(['192.0.2.1', '2001:db8:0:0:0:0:0:1'], $r->hosts['ns1.example.in']['addr'], 'stored as the registry writes it');
     $c->hostCreate('ns2.example.in');
     $info = $c->hostInfo('ns1.example.in');
-    eq(['192.0.2.1', '2001:db8::1'], $info['host']['addr']);
+    eq(['192.0.2.1', '2001:db8:0:0:0:0:0:1'], $info['host']['addr']);
     $c->hostUpdate('ns1.example.in', ['192.0.2.2'], ['192.0.2.1']);
-    eq(['2001:db8::1', '192.0.2.2'], $r->hosts['ns1.example.in']['addr']);
+    eq(['2001:db8:0:0:0:0:0:1', '192.0.2.2'], $r->hosts['ns1.example.in']['addr']);
     $before = count($r->commands);
     $c->hostUpdate('ns1.example.in', [], []);
     eq($before, count($r->commands), 'empty host update sends nothing');

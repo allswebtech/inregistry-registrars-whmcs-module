@@ -95,6 +95,11 @@ class ScriptedEppClient extends EppClient
     {
         return $this->newClTRID($action);
     }
+
+    public function exposeSslOptions()
+    {
+        return $this->sslOptions();
+    }
 }
 
 /** Client fed a fixed byte string ("the server side"); writes are discarded. */

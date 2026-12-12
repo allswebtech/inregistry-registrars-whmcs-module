@@ -318,15 +318,68 @@ final class WhmcsExpiry
     }
 }
 
+/** Days from 'Y-m-d' $a to 'Y-m-d' $b (negative when $b is earlier). */
+function ok_epp_dayDiff($a, $b)
+{
+    $utc = new \DateTimeZone('UTC');
+    $diff = (new \DateTime($a . ' 00:00:00', $utc))->diff(new \DateTime($b . ' 00:00:00', $utc));
+    return $diff->invert ? -$diff->days : $diff->days;
+}
+
+/**
+ * True when two 'Y-m-d' dates are the same date, one day either way: the
+ * registry's UTC date and a date WHMCS stored in the server's time zone (1.x
+ * did) can differ by one day for the same instant.
+ */
+function ok_epp_sameDay($a, $b)
+{
+    return $a !== '' && $b !== '' && abs(ok_epp_dayDiff($a, $b)) <= 1;
+}
+
+/** 'Y-m-d' plus whole years; 29 February becomes 28 February in a common year. */
+function ok_epp_addYears($date, $years)
+{
+    list($y, $m, $d) = array_map('intval', explode('-', $date));
+    $y += (int) $years;
+    if (!checkdate($m, $d, $y)) {
+        $d = 28;
+    }
+    return sprintf('%04d-%02d-%02d', $y, $m, $d);
+}
+
+/** 'Y-m-d' plus days. */
+function ok_epp_addDays($date, $days)
+{
+    $dt = new \DateTime($date . ' 00:00:00', new \DateTimeZone('UTC'));
+    $dt->modify(((int) $days >= 0 ? '+' : '') . (int) $days . ' days');
+    return $dt->format('Y-m-d');
+}
+
+/**
+ * Whole years the registry date is past the WHMCS date: k >= 1 when the
+ * registry date is the WHMCS date plus exactly k years (one day either way),
+ * else 0. Dates of one domain differ by whole years; any other gap is no
+ * renewed year.
+ */
+function ok_epp_registryYearsAhead($registry, $whmcs)
+{
+    if ($registry === '' || $whmcs === '' || $registry <= $whmcs) {
+        return 0;
+    }
+    $years = (int) substr($registry, 0, 4) - (int) substr($whmcs, 0, 4);
+    foreach ([$years, $years - 1, $years + 1] as $k) {
+        if ($k >= 1 && ok_epp_sameDay($registry, ok_epp_addYears($whmcs, $k))) {
+            return $k;
+        }
+    }
+    return 0;
+}
+
 /**
  * The registry auto-renews on the expiry date (+1 year) and keeps the domain
  * in the RFC 3915 autoRenewPeriod grace for 45 days; that year is charged
- * only later. It counts as paid ("accepted") once WHMCS's own expiry date W
- * has caught up with it: W known and W >= E - 183 days (E = registry exDate).
- *
- * Returns true when the domain is in autoRenewPeriod and that year is NOT
- * accepted yet (W unknown or older): then the paid-through date is E - 1 year
- * and the first renewed year needs no registry command.
+ * only later. True when the domain is in autoRenewPeriod and WHMCS does not
+ * have that year yet: W unknown, or W earlier than E and not the same date.
  */
 function ok_epp_autoRenewUnpaid($exDate, array $rgpStatus, $whmcsExpiry)
 {
@@ -338,9 +391,7 @@ function ok_epp_autoRenewUnpaid($exDate, array $rgpStatus, $whmcsExpiry)
     if ($e === '' || $w === '') {
         return true;
     }
-    $threshold = new \DateTime($e . ' 00:00:00', new \DateTimeZone('UTC'));
-    $threshold->modify('-183 days');
-    return $w < $threshold->format('Y-m-d');
+    return $w < $e && !ok_epp_sameDay($w, $e);
 }
 
 /**
@@ -360,10 +411,561 @@ function ok_epp_expiryDate($exDate, $unpaidAutoRenew = false)
     return sprintf('%04d-%02d-%02d', $year - 1, $month, $day);
 }
 
+/**
+ * Expiry date to report to WHMCS, from the registry date R and WHMCS's
+ * stored date W, one day either way (README, "Domain sync"). $settle: the
+ * sync cron first marks pending renewals done that R shows carried out; the
+ * domain page only reads.
+ */
+function ok_epp_syncExpiry(array $params, array $info, $domainName = '', $settle = false)
+{
+    $registry = ok_epp_datePart($info['exDate']);
+    $whmcs = WhmcsExpiry::get($params);
+    if ($registry === '') {
+        return '';
+    }
+    if ($settle) {
+        Renewals::settleCarriedOut($params, $domainName, $registry);
+    }
+    if ($whmcs === '') {
+        return ok_epp_expiryDate($registry, ok_epp_autoRenewUnpaid($registry, $info['rgpStatus'], ''));
+    }
+    if (ok_epp_sameDay($registry, $whmcs)) {
+        return $registry;
+    }
+    if ($registry < $whmcs) {
+        ok_epp_modulelog($domainName, "WHMCS expiry {$whmcs} is later than the registry expiry {$registry}: WHMCS counts more than the registry has. Reporting {$registry}.", 'Sync-registryBehind');
+        return $registry;
+    }
+    $done = Renewals::doneWithTarget($params, $domainName, $registry);
+    if ($done !== null) {
+        return $registry; // a renewal of this module led there
+    }
+    if (Renewals::doneWithTarget($params, $domainName, $whmcs) !== null) {
+        ok_epp_modulelog($domainName, "WHMCS expiry {$whmcs} is what the last renewal paid; the registry expiry {$registry} is further, and nobody paid that"
+            . " here. Reporting {$whmcs}.", 'Sync-unpaidRenewal');
+        return $whmcs;
+    }
+    if ($whmcs > ok_epp_addDays(gmdate('Y-m-d'), 1)) {
+        ok_epp_modulelog($domainName, "Registry expiry {$registry} is later than the WHMCS expiry {$whmcs}, which is still ahead, and this module sent no renew for it:"
+            . " renewed in the registrar console. Reporting {$registry}.", 'Sync-consoleRenewal');
+        return $registry;
+    }
+    ok_epp_modulelog($domainName, "WHMCS expiry {$whmcs} is today or past and the registry expiry {$registry} is later: the registry renewed the domain itself,"
+        . " the customer has not paid for it in WHMCS. Reporting {$whmcs}.", 'Sync-unpaidRenewal');
+    return $whmcs;
+}
+
 /** Paid-through date for a domainInfo result, using WHMCS's stored expiry. */
 function ok_epp_paidThrough(array $params, array $info)
 {
     return ok_epp_expiryDate($info['exDate'], ok_epp_autoRenewUnpaid($info['exDate'], $info['rgpStatus'], WhmcsExpiry::get($params)));
+}
+
+// ----------------------------------------------------------------------
+// The module's table (mod_inregistry): renewals sent, transfers away seen
+// ----------------------------------------------------------------------
+
+final class ModuleTable
+{
+    const NAME = 'mod_inregistry';
+
+    /** Creates the table when it does not exist yet. Throws when that fails. */
+    public static function ensure()
+    {
+        try {
+            if (!class_exists('\WHMCS\Database\Capsule')) {
+                throw new \RuntimeException('the WHMCS database is not available');
+            }
+            $schema = \WHMCS\Database\Capsule::schema();
+            if ($schema->hasTable(self::NAME)) {
+                return;
+            }
+            try {
+                $schema->create(self::NAME, function ($table) {
+                    $table->increments('id');
+                    $table->string('kind', 16); // renew | away | breaker
+                    $table->unsignedInteger('domainid')->default(0);
+                    $table->string('domain', 191); // 191 x 4 bytes (utf8mb4) fits the 767-byte key prefix of ROW_FORMAT=COMPACT
+                    $table->date('cur_exp_date')->nullable();     // renew: curExpDate sent
+                    $table->unsignedTinyInteger('years')->default(0);  // renew: years sent
+                    $table->unsignedTinyInteger('period')->default(0); // renew: years WHMCS asked for
+                    $table->date('whmcs_exp_date')->nullable();   // renew: WHMCS expiry when asked
+                    $table->date('target_exp_date')->nullable();  // renew: WHMCS expiry + period
+                    $table->string('state', 16);
+                    $table->string('lock_key', 64)->nullable();   // away slots and the breaker latch
+                    $table->dateTime('created_at');
+                    $table->dateTime('updated_at');
+                    // UNIQUE first: Capsule adds each index in its own ALTER and stops at the first that fails.
+                    $table->unique('lock_key');
+                    $table->index(['domain', 'kind']);
+                });
+            } catch (\Throwable $e) {
+                // Only a table a parallel request created in between is fine; a failed index is not.
+                $exists = (string) $e->getCode() === '42S01' || preg_match('/\b42S01\b|\b1050\b|already exists/i', $e->getMessage());
+                if (!$exists || !$schema->hasTable(self::NAME)) {
+                    throw $e;
+                }
+            }
+        } catch (\Throwable $e) {
+            throw new EppException('Could not create the module table ' . self::NAME . ' in the WHMCS database (' . $e->getMessage() . '). Nothing was sent to the registry.');
+        }
+    }
+
+    /** True when the table has its UNIQUE key on lock_key alone (the breaker depends on it). */
+    public static function hasLockKeyUnique()
+    {
+        try {
+            $rows = \WHMCS\Database\Capsule::connection()->select('SHOW INDEX FROM `' . self::NAME . '`');
+        } catch (\Throwable $e) {
+            return false;
+        }
+        $keys = [];
+        foreach ($rows as $row) {
+            $row = (array) $row;
+            $keys[(string) $row['Key_name']][] = [(string) $row['Column_name'], (int) $row['Non_unique']];
+        }
+        foreach ($keys as $columns) {
+            if (count($columns) === 1 && $columns[0][0] === 'lock_key' && $columns[0][1] === 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static function exists()
+    {
+        try {
+            return class_exists('\WHMCS\Database\Capsule') && \WHMCS\Database\Capsule::schema()->hasTable(self::NAME);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    public static function table()
+    {
+        return \WHMCS\Database\Capsule::table(self::NAME);
+    }
+
+    public static function query(array $params, $domainName, $kind)
+    {
+        self::ensure();
+        $q = self::table()->where('kind', $kind)->where('domain', strtolower((string) $domainName));
+        $domainId = (int) ($params['domainid'] ?? 0);
+        if ($domainId > 0) {
+            $q->where('domainid', $domainId);
+        }
+        return $q;
+    }
+
+    public static function insert(array $params, $domainName, array $row)
+    {
+        self::ensure();
+        $now = gmdate('Y-m-d H:i:s');
+        return self::table()->insertGetId(array_merge([
+            'domainid' => (int) ($params['domainid'] ?? 0),
+            'domain' => strtolower((string) $domainName),
+            'cur_exp_date' => null,
+            'years' => 0,
+            'period' => 0,
+            'whmcs_exp_date' => null,
+            'target_exp_date' => null,
+            'lock_key' => null,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ], $row));
+    }
+
+    /** Inserts a row whose lock_key may already exist; false when it did (UNIQUE key). */
+    public static function insertOnce(array $params, $domainName, array $row)
+    {
+        try {
+            self::insert($params, $domainName, $row);
+            return true;
+        } catch (EppException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            $exists = self::table()->where('lock_key', $row['lock_key'])->count() > 0;
+            if ($exists) {
+                return false;
+            }
+            throw $e;
+        }
+    }
+}
+
+/**
+ * Renewals this module sent or settled. A retry of the same renewal reuses the
+ * curExpDate of its first attempt, so the registry cannot carry it out twice
+ * (RFC 5731 3.2.3).
+ */
+final class Renewals
+{
+    public static function pending(array $params, $domainName)
+    {
+        return ModuleTable::query($params, $domainName, 'renew')->where('state', 'pending')->orderBy('id', 'desc')->first();
+    }
+
+    public static function get($id)
+    {
+        ModuleTable::ensure();
+        return ModuleTable::table()->where('id', (int) $id)->first();
+    }
+
+    public static function add(array $params, $domainName, array $fields)
+    {
+        return ModuleTable::insert($params, $domainName, ['kind' => 'renew'] + $fields);
+    }
+
+    public static function setState($id, $state)
+    {
+        ModuleTable::table()->where('id', (int) $id)->update(['state' => $state, 'updated_at' => gmdate('Y-m-d H:i:s')]);
+    }
+
+    /** The registry expiry a row's renew leads to: curExpDate + years sent. */
+    public static function registryTarget($row)
+    {
+        return ok_epp_addYears((string) $row->cur_exp_date, (int) $row->years);
+    }
+
+    /** True when a call for $period years with WHMCS expiry $whmcs is the renewal $row records. */
+    public static function sameRenewal($row, $period, $whmcs)
+    {
+        return (int) $row->period === (int) $period && (string) ($row->whmcs_exp_date ?? '') === (string) $whmcs;
+    }
+
+    /**
+     * Settles a pending row against the registry date $registry: done when its
+     * renew was carried out, abandoned when the registry did not move, closed
+     * otherwise. Returns the new state.
+     */
+    public static function settle($row, $registry)
+    {
+        if (ok_epp_sameDay($registry, self::registryTarget($row))) {
+            $state = 'done';
+        } elseif ($registry === (string) $row->cur_exp_date) {
+            $state = 'abandoned';
+        } else {
+            $state = 'closed';
+        }
+        self::setState($row->id, $state);
+        return $state;
+    }
+
+    /** Marks pending rows done whose renew the registry date $registry shows carried out. */
+    public static function settleCarriedOut(array $params, $domainName, $registry)
+    {
+        foreach (ModuleTable::query($params, $domainName, 'renew')->where('state', 'pending')->get() as $row) {
+            if (ok_epp_sameDay($registry, self::registryTarget($row))) {
+                self::setState($row->id, 'done');
+            }
+        }
+    }
+
+    /** A done renewal whose target (WHMCS expiry + period) is $date, one day either way, or null. */
+    public static function doneWithTarget(array $params, $domainName, $date)
+    {
+        foreach (ModuleTable::query($params, $domainName, 'renew')->where('state', 'done')->orderBy('id', 'desc')->limit(50)->get() as $row) {
+            if (ok_epp_sameDay((string) $row->target_exp_date, $date)) {
+                return $row;
+            }
+        }
+        return null;
+    }
+}
+
+/**
+ * Circuit breaker of transferredAway: more domains than a real transfer-out
+ * brings within 24 hours points at a Client ID written differently from the
+ * registry's domain:clID. Up to LIMIT domains take a slot (rows with a UNIQUE
+ * lock_key, each claimed by one conditional UPDATE); the next one sets the
+ * latch, which stays until the registrar settings are saved again.
+ */
+final class TransfersAway
+{
+    const LIMIT = 3;
+    const FREE = '1970-01-01 00:00:00';
+
+    /** True (and recorded) when $domainName may be reported as transferred away. */
+    public static function allow(array $params, $domainName)
+    {
+        ModuleTable::ensure();
+        $domain = strtolower((string) $domainName);
+        if (!ModuleTable::hasLockKeyUnique()) {
+            $message = 'Not marked as transferred away: the module table ' . ModuleTable::NAME . ' has no UNIQUE key on lock_key, which the'
+                . ' transferred-away check needs (the database refused to add it when the table was created). Add it in the WHMCS database:'
+                . " DELETE FROM `mod_inregistry` WHERE kind IN ('breaker', 'away'); ALTER TABLE `mod_inregistry` ADD UNIQUE"
+                . ' `mod_inregistry_lock_key_unique` (`lock_key`);';
+            ok_epp_modulelog($domainName, 'ERROR: ' . $message, 'Sync-transferredAway-noUniqueKey');
+            throw new EppException($message);
+        }
+        if (self::latched()) {
+            return false;
+        }
+        for ($k = 1; $k <= self::LIMIT; $k++) {
+            ModuleTable::insertOnce([], '', ['kind' => 'away', 'state' => 'free', 'lock_key' => "away-{$k}", 'created_at' => self::FREE, 'updated_at' => self::FREE]);
+        }
+        $since = gmdate('Y-m-d H:i:s', time() - 86400);
+        if (ModuleTable::table()->where('kind', 'away')->where('domain', $domain)->where('created_at', '>=', $since)->count() > 0) {
+            return true; // already counted in this window
+        }
+        $now = gmdate('Y-m-d H:i:s');
+        for ($k = 1; $k <= self::LIMIT; $k++) {
+            $claimed = ModuleTable::table()->where('lock_key', "away-{$k}")->where('created_at', '<', $since)->update([
+                'domain' => $domain, 'domainid' => (int) ($params['domainid'] ?? 0), 'state' => 'flagged', 'created_at' => $now, 'updated_at' => $now,
+            ]);
+            if ($claimed === 1) {
+                return true;
+            }
+        }
+        ModuleTable::insertOnce($params, $domainName, ['kind' => 'breaker', 'state' => 'tripped', 'lock_key' => 'breaker']);
+        return false;
+    }
+
+    public static function latched()
+    {
+        return ModuleTable::table()->where('lock_key', 'breaker')->count() > 0;
+    }
+
+    /** Clears the latch and the slots (Save Changes of the registrar settings). */
+    public static function reset()
+    {
+        if (!ModuleTable::exists()) {
+            return;
+        }
+        ModuleTable::table()->where('kind', 'breaker')->delete();
+        ModuleTable::table()->where('kind', 'away')->delete();
+    }
+}
+
+// ----------------------------------------------------------------------
+// Certificate, key and CA files (local checks; nothing is sent)
+// ----------------------------------------------------------------------
+
+/**
+ * Folders a web server may serve: WHMCS's ROOTDIR (else the WHMCS folder this
+ * module sits in) and the request's DOCUMENT_ROOT. Tests set $roots.
+ */
+final class WebRoots
+{
+    /** @var string[]|null */
+    public static $roots = null;
+
+    public static function get()
+    {
+        if (self::$roots !== null) {
+            $candidates = self::$roots;
+        } else {
+            $candidates = [defined('ROOTDIR') ? (string) ROOTDIR : dirname(__DIR__, 4)];
+            if (!empty($_SERVER['DOCUMENT_ROOT']) && is_string($_SERVER['DOCUMENT_ROOT'])) {
+                $candidates[] = $_SERVER['DOCUMENT_ROOT'];
+            }
+        }
+        $roots = [];
+        foreach ($candidates as $root) {
+            $real = @realpath((string) $root);
+            if ($real !== false && $real !== '/' && !in_array($real, $roots, true)) {
+                $roots[] = $real;
+            }
+        }
+        return $roots;
+    }
+
+    /** The outermost web root that holds $path (as given, or after resolving links), or ''. */
+    public static function holding($path)
+    {
+        // The path as given, with its folder resolved (a link in the web root
+        // is served even when it points outside), and fully resolved.
+        $paths = [rtrim(str_replace('\\', '/', (string) $path), '/')];
+        $folder = @realpath(dirname((string) $path));
+        if ($folder !== false) {
+            $paths[] = rtrim($folder, '/') . '/' . basename((string) $path);
+        }
+        $real = @realpath((string) $path);
+        if ($real !== false) {
+            $paths[] = $real;
+        }
+        $holding = '';
+        foreach (self::get() as $root) {
+            foreach ($paths as $p) {
+                if (strpos($p . '/', rtrim($root, '/') . '/') === 0 && ($holding === '' || strlen($root) < strlen($holding))) {
+                    $holding = $root;
+                }
+            }
+        }
+        return $holding;
+    }
+
+    /** A folder next to the outermost web root $root, outside every web root, for the EPP files. */
+    public static function suggestion($root)
+    {
+        $parent = dirname($root);
+        $dir = rtrim($parent, '/') . '/epp-certs';
+        if ($parent === '/' || $parent === '.' || self::holding($dir) !== '') {
+            return '/home/<user>/epp-certs';
+        }
+        return $dir;
+    }
+}
+
+/** PEM blocks of a file: list of ['type' => 'CERTIFICATE', 'pem' => '-----BEGIN ...']. */
+function ok_epp_pemBlocks($contents)
+{
+    $blocks = [];
+    if (preg_match_all('/-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----/s', (string) $contents, $m, PREG_SET_ORDER)) {
+        foreach ($m as $block) {
+            $blocks[] = ['type' => $block[1], 'pem' => $block[0]];
+        }
+    }
+    return $blocks;
+}
+
+function ok_epp_pemOfType(array $blocks, $suffix)
+{
+    return array_values(array_filter($blocks, function ($b) use ($suffix) {
+        return substr($b['type'], -strlen($suffix)) === $suffix && strpos($b['type'], 'REQUEST') === false;
+    }));
+}
+
+function ok_epp_certLabel(array $info)
+{
+    $cn = isset($info['subject']['CN']) ? (is_array($info['subject']['CN']) ? implode(',', $info['subject']['CN']) : $info['subject']['CN']) : '?';
+    return 'CN=' . $cn;
+}
+
+/**
+ * Problems with the Signed Certificate, Private Key, Pass Phrase and Registry
+ * CA Certificate files, as sentences for the admin. [] when none is found.
+ * Never includes key material. $webRoot: also report files a web server may serve.
+ */
+function ok_epp_certificateProblems(array $settings, $now = null, $webRoot = true)
+{
+    $now = $now === null ? time() : (int) $now;
+    $get = function ($key) use ($settings) {
+        return isset($settings[$key]) && is_scalar($settings[$key]) ? trim((string) $settings[$key]) : '';
+    };
+    $certPath = $get('local_cert');
+    $keyPath = $get('local_pk');
+    $passphrase = isset($settings['passphrase']) && is_scalar($settings['passphrase']) ? (string) $settings['passphrase'] : '';
+    $caPath = $get('cafile');
+    $problems = [];
+
+    if ($webRoot) {
+        foreach (['Signed Certificate' => $certPath, 'Private Key' => $keyPath] as $label => $path) {
+            $root = $path !== '' ? WebRoots::holding($path) : '';
+            if ($root !== '') {
+                $dir = WebRoots::suggestion($root);
+                $base = basename($path);
+                $problems[] = "{$label} is inside the web root ({$root}), so it may be downloadable over HTTP."
+                    . ' Move it to a folder outside the web root: mkdir -p ' . escapeshellarg($dir) . ' && mv ' . escapeshellarg($path) . ' ' . escapeshellarg($dir . '/')
+                    . ' && chmod 600 ' . escapeshellarg($dir . '/' . $base) . ','
+                    . " then set {$label} to {$dir}/{$base}.";
+            }
+        }
+    }
+
+    if ($certPath !== '' && is_readable($certPath)) {
+        $blocks = ok_epp_pemBlocks(@file_get_contents($certPath));
+        $certs = [];
+        foreach (ok_epp_pemOfType($blocks, 'CERTIFICATE') as $b) {
+            $x509 = @openssl_x509_read($b['pem']);
+            if ($x509 !== false) {
+                $certs[] = ['x509' => $x509, 'info' => openssl_x509_parse($x509)];
+            }
+        }
+
+        $key = null;
+        $keyName = $keyPath !== '' ? 'the Private Key' : 'the private key in the Signed Certificate file';
+        $keySource = $keyPath !== '' ? $keyPath : $certPath;
+        if (!$certs) {
+            $types = array_column($blocks, 'type');
+            if (in_array('CERTIFICATE REQUEST', $types, true) || in_array('NEW CERTIFICATE REQUEST', $types, true)) {
+                $problems[] = 'Signed Certificate holds a certificate signing request (CSR), not the certificate: download the signed certificate from the registrar console.';
+            } else {
+                $problems[] = 'Signed Certificate holds no certificate in PEM form (-----BEGIN CERTIFICATE-----). A .cer/.der file must be converted to PEM first.';
+            }
+        } elseif ($keyPath === '' || is_readable($keyPath)) {
+            $keys = ok_epp_pemOfType(ok_epp_pemBlocks(@file_get_contents($keySource)), 'PRIVATE KEY');
+            if (!$keys) {
+                $problems[] = $keyPath !== ''
+                    ? 'Private Key holds no private key in PEM form (-----BEGIN PRIVATE KEY-----).'
+                    : 'Signed Certificate holds no private key: set Private Key to the key file.';
+            } elseif (strpos($keys[0]['type'], 'ENCRYPTED') !== false || strpos($keys[0]['pem'], 'ENCRYPTED') !== false) {
+                if ($passphrase === '') {
+                    $problems[] = ucfirst($keyName) . ' is encrypted: enter its Pass Phrase.';
+                } else {
+                    $key = @openssl_pkey_get_private($keys[0]['pem'], $passphrase);
+                    if ($key === false) {
+                        $key = null;
+                        $problems[] = "Pass Phrase does not open {$keyName}.";
+                    }
+                }
+            } else {
+                $key = @openssl_pkey_get_private($keys[0]['pem']);
+                if ($key === false) {
+                    $key = null;
+                    $problems[] = ucfirst($keyName) . ' could not be read as a PEM private key.';
+                }
+            }
+        }
+
+        if ($certs) {
+            $leaf = $certs[0];
+            if ($key !== null && !openssl_x509_check_private_key($leaf['x509'], $key)) {
+                $match = null;
+                foreach ($certs as $i => $c) {
+                    if ($i > 0 && openssl_x509_check_private_key($c['x509'], $key)) {
+                        $match = $c;
+                        break;
+                    }
+                }
+                if ($match !== null) {
+                    $problems[] = 'Signed Certificate starts with ' . ok_epp_certLabel($leaf['info']) . ': put your certificate ('
+                        . ok_epp_certLabel($match['info']) . ') first in the file, then the CA certificates.';
+                    $leaf = $match;
+                } else {
+                    $problems[] = 'Private Key does not belong to the Signed Certificate (' . ok_epp_certLabel($leaf['info'])
+                        . '): use the certificate the registry issued for this key, or the key you made the CSR with.';
+                }
+            }
+            $from = (int) ($leaf['info']['validFrom_time_t'] ?? 0);
+            $to = (int) ($leaf['info']['validTo_time_t'] ?? 0);
+            if ($to > 0 && $to < $now) {
+                $problems[] = 'Signed Certificate expired on ' . gmdate('Y-m-d H:i', $to) . ' UTC (' . ok_epp_certLabel($leaf['info'])
+                    . '): install the new certificate from the registrar console.';
+            } elseif ($from > $now) {
+                $problems[] = 'Signed Certificate is not valid before ' . gmdate('Y-m-d H:i', $from) . ' UTC (' . ok_epp_certLabel($leaf['info']) . ').';
+            }
+        }
+    }
+
+    if ($caPath !== '' && is_readable($caPath)) {
+        $valid = 0;
+        $count = 0;
+        foreach (ok_epp_pemOfType(ok_epp_pemBlocks(@file_get_contents($caPath)), 'CERTIFICATE') as $b) {
+            $x509 = @openssl_x509_read($b['pem']);
+            if ($x509 === false) {
+                continue;
+            }
+            $count++;
+            $info = openssl_x509_parse($x509);
+            if ((int) ($info['validTo_time_t'] ?? 0) >= $now && (int) ($info['validFrom_time_t'] ?? 0) <= $now) {
+                $valid++;
+            }
+        }
+        if ($count === 0) {
+            $problems[] = 'Registry CA Certificate holds no certificate in PEM form (-----BEGIN CERTIFICATE-----).';
+        } elseif ($valid === 0) {
+            $problems[] = 'Every certificate in Registry CA Certificate has expired: use the current CA file from the registrar console, or empty the setting in production to use the CA shipped with the module.';
+        }
+    }
+
+    if (function_exists('openssl_error_string')) {
+        while (openssl_error_string() !== false) {
+            // Drop the queue so a later connection error lists only its own reasons.
+        }
+    }
+    return $problems;
 }
 
 // ----------------------------------------------------------------------
@@ -391,12 +993,88 @@ final class ClientFactory
     }
 }
 
+/**
+ * Who reads a module answer: admins (admin area, cron) get the full text,
+ * everyone else (client area, API) a generic line for connection and PHP
+ * errors. Tests set $admin.
+ */
+final class Area
+{
+    /** @var bool|null */
+    public static $admin = null;
+
+    public static function isAdmin()
+    {
+        if (self::$admin !== null) {
+            return self::$admin;
+        }
+        return defined('ADMINAREA') || PHP_SAPI === 'cli';
+    }
+}
+
 function ok_epp_errorMessage($e)
 {
+    if ($e instanceof ConnectionException) {
+        return Area::isAdmin() ? $e->getMessage() : 'The domain registry cannot be reached right now. Please try again later.';
+    }
     if ($e instanceof EppException) {
         return $e->getMessage();
     }
-    return 'Module error: ' . $e->getMessage();
+    return Area::isAdmin() ? 'Module error: ' . $e->getMessage() : 'The domain registry module failed. Please try again later.';
+}
+
+/**
+ * The exception to throw to WHMCS in place of $e: class $class, the message
+ * of $e (with $secrets masked), no previous exception, and a trace without
+ * call arguments. With zend.exception_ignore_args=0 a trace holds every
+ * function's arguments, among them WHMCS's own frames with the registrar
+ * settings (password, pass phrase) and auth codes, and WHMCS writes such
+ * traces to its logs.
+ */
+function ok_epp_safeException(\Throwable $e, $class, $prefix = '', array $secrets = [])
+{
+    $safe = new $class(ok_epp_maskSecrets($prefix . $e->getMessage(), $secrets));
+    ok_epp_dropTraceArgs($safe);
+    return $safe;
+}
+
+/** Removes the call arguments from the trace of $e (in place). */
+function ok_epp_dropTraceArgs(\Throwable $e)
+{
+    try {
+        $prop = new \ReflectionProperty($e instanceof \Error ? \Error::class : \Exception::class, 'trace');
+        if (PHP_VERSION_ID < 80100) {
+            $prop->setAccessible(true);
+        }
+        $frames = [];
+        foreach ((array) $prop->getValue($e) as $frame) {
+            unset($frame['args']);
+            $frames[] = $frame;
+        }
+        $prop->setValue($e, $frames);
+    } catch (\Throwable $ignored) {
+        // Never worse than the original exception.
+    }
+}
+
+/** The secrets in WHMCS module params: password, pass phrase, auth code. */
+function ok_epp_paramSecrets($params)
+{
+    $out = [];
+    foreach (['pw', 'passphrase', 'transfersecret', 'eppcode'] as $key) {
+        if (is_array($params) && isset($params[$key]) && is_scalar($params[$key]) && (string) $params[$key] !== '') {
+            $out[] = (string) $params[$key];
+        }
+    }
+    return $out;
+}
+
+/** Connection failures have no EPP exchange to log: write their full text to the Module Log. */
+function ok_epp_logConnectFailure($e)
+{
+    if ($e instanceof ConnectionException) {
+        ok_epp_modulelog('connect', $e->getMessage(), 'connect-error');
+    }
 }
 
 /** Logged-in client, or (object) ['error' => message]. */
@@ -405,6 +1083,7 @@ function ok_epp_startEppClient(array $config)
     try {
         return ClientFactory::create($config);
     } catch (\Throwable $e) {
+        ok_epp_logConnectFailure($e);
         return (object) ['error' => ok_epp_errorMessage($e)];
     }
 }
@@ -418,6 +1097,7 @@ function ok_epp_withClient(array $config, callable $fn)
     try {
         $con = ClientFactory::create($config);
     } catch (\Throwable $e) {
+        ok_epp_logConnectFailure($e);
         return ['error' => ok_epp_errorMessage($e)];
     }
 
@@ -614,20 +1294,121 @@ function ok_epp_TransferDomain(array $config, $domainName, $transferSecret)
 function ok_epp_RenewDomain(array $config, $domainName)
 {
     return ok_epp_withClient($config, function ($con) use ($config, $domainName) {
-        $period = isset($config['regperiod']) && is_numeric($config['regperiod']) ? (int) $config['regperiod'] : 1;
-        $info = $con->domainInfo($domainName)['domain'];
+        ModuleTable::ensure(); // before anything is sent
+        $period = isset($config['regperiod']) && is_numeric($config['regperiod']) ? max(1, (int) $config['regperiod']) : 1;
+        $whmcs = WhmcsExpiry::get($config);
 
-        // An auto-renewed year not yet accepted counts as the first year paid now.
-        if (ok_epp_autoRenewUnpaid($info['exDate'], $info['rgpStatus'], WhmcsExpiry::get($config))) {
-            if ($period <= 1) {
-                ok_epp_modulelog($domainName, 'Registry auto-renewal (autoRenewPeriod) accepted as this renewal; no renew command sent.', 'RenewDomain-autoRenew');
-                return ['success' => true];
+        $pending = Renewals::pending($config, $domainName);
+        if ($pending !== null) {
+            if (Renewals::sameRenewal($pending, $period, $whmcs)) {
+                // The same renewal again (its answer was lost): resend it exactly.
+                ok_epp_modulelog($domainName, "Retrying the renewal recorded on {$pending->created_at} UTC ({$period} year(s), WHMCS expiry "
+                    . ($whmcs !== '' ? $whmcs : 'unknown') . ") with its curExpDate {$pending->cur_exp_date}: the registry carries it out only if"
+                    . ' the first attempt did not.', 'RenewDomain-retry');
+                return ok_epp_sendRenewal($con, $domainName, $pending);
             }
-            $period--;
+            // Another renewal: settle the old one against the registry first.
+            $now = ok_epp_datePart($con->domainInfo($domainName)['domain']['exDate']);
+            $state = Renewals::settle($pending, $now);
+            ok_epp_modulelog($domainName, "An earlier renewal ({$pending->period} year(s), WHMCS expiry " . ($pending->whmcs_exp_date ?: 'unknown')
+                . ", curExpDate {$pending->cur_exp_date}) was not retried; with the registry expiry at {$now} it is {$state}.", 'RenewDomain-settled');
         }
-        $con->domainRenew($domainName, $period, $info['exDate']);
-        return ['success' => true];
+
+        $info = $con->domainInfo($domainName)['domain'];
+        $registry = ok_epp_datePart($info['exDate']);
+        if ($registry === '') {
+            throw new EppException("The registry returned no expiry date for {$domainName}: nothing renewed.");
+        }
+        $years = $period;
+        if ($whmcs !== '') {
+            // Whole years the registry already has past WHMCS's date (its own auto-renewal,
+            // a renewal in the registrar console) are the ones being paid now.
+            $ahead = ok_epp_registryYearsAhead($registry, $whmcs);
+            if ($ahead > 0) {
+                $years = max(0, $period - $ahead);
+                ok_epp_modulelog($domainName, "Registry expiry {$registry} is {$ahead} year(s) past the WHMCS expiry {$whmcs}: "
+                    . ($years > 0 ? "renewing {$years} of {$period} year(s)." : "no renew command sent for {$period} year(s)."), 'RenewDomain-alreadyRenewed');
+            }
+            $target = ok_epp_addYears($whmcs, $period); // what WHMCS will show; never the registry date
+        } else {
+            if (ok_epp_autoRenewUnpaid($registry, $info['rgpStatus'], '')) {
+                $years = $period - 1;
+                ok_epp_modulelog($domainName, 'Registry auto-renewal (autoRenewPeriod) accepted as the first renewed year'
+                    . ($years > 0 ? "; renewing {$years} more." : '; no renew command sent.'), 'RenewDomain-autoRenew');
+            }
+            $target = ok_epp_addYears($registry, $years); // WHMCS date unknown: from the registry
+        }
+
+        $row = ['cur_exp_date' => $registry, 'years' => max(0, $years), 'period' => $period,
+            'whmcs_exp_date' => $whmcs !== '' ? $whmcs : null, 'target_exp_date' => $target];
+        if ($years <= 0) {
+            Renewals::add($config, $domainName, $row + ['state' => 'done']);
+            return ['success' => true];
+        }
+        // Recorded before it is sent, so a retry finds it whatever happens to the answer.
+        $id = Renewals::add($config, $domainName, $row + ['state' => 'pending']);
+        return ok_epp_sendRenewal($con, $domainName, Renewals::get($id));
     });
+}
+
+/** Sends a recorded renewal and settles its record. */
+function ok_epp_sendRenewal($con, $domainName, $renewal)
+{
+    $expected = Renewals::registryTarget($renewal);
+    try {
+        $answer = $con->domainRenew($domainName, (int) $renewal->years, (string) $renewal->cur_exp_date);
+    } catch (EppException $e) {
+        $code = $e->getCode();
+        $pendingNote = 'No definite answer to the renew (' . $e->getMessage() . '): kept as pending; the same renewal resends it with the same curExpDate.';
+        if ($code < 2000) {
+            ok_epp_modulelog($domainName, $pendingNote, 'RenewDomain-pending');
+            throw $e;
+        }
+        // Refused: with 2004 for a stale curExpDate (measured on OT&E), or with a generic 2400
+        // or 2500-2502. Did an earlier attempt already get the registry there?
+        $generic = in_array($code, [2400, 2500, 2501, 2502], true);
+        try {
+            $now = ok_epp_datePart($con->domainInfo($domainName)['domain']['exDate']);
+        } catch (EppException $ignored) {
+            ok_epp_modulelog($domainName, $pendingNote, 'RenewDomain-pending');
+            throw $e; // unknown: the row stays pending
+        }
+        if (ok_epp_sameDay($now, $expected)) {
+            Renewals::setState($renewal->id, 'done');
+            ok_epp_modulelog($domainName, 'The registry refused the renew (' . $e->getMessage() . ") and its expiry is already {$now}, where this renewal leads:"
+                . ' an earlier attempt was carried out. No second renew sent.', 'RenewDomain-alreadyDone');
+            return ['success' => true];
+        }
+        if ($now === (string) $renewal->cur_exp_date) {
+            if ($generic) {
+                ok_epp_modulelog($domainName, $pendingNote, 'RenewDomain-pending');
+                throw $e; // not a definite refusal: the same renewal resends it
+            }
+            Renewals::setState($renewal->id, 'failed');
+            throw $e;
+        }
+        Renewals::setState($renewal->id, 'closed');
+        throw new EppException($e->getMessage() . " The registry expiry is now {$now}, neither {$renewal->cur_exp_date} nor {$expected}:"
+            . " this renewal attempt is closed, the next one starts from {$now}.", $code, $e);
+    }
+    Renewals::setState($renewal->id, 'done');
+
+    // RFC 5731 3.2.3: the registry refuses a curExpDate that is not the current expiry. A registry
+    // that ignores it renews a retried renewal twice: say so loudly.
+    $new = ok_epp_datePart($answer['domain']['exDate'] ?? '');
+    if ($new === '') {
+        try {
+            $new = ok_epp_datePart($con->domainInfo($domainName)['domain']['exDate']);
+        } catch (EppException $ignored) {
+            $new = '';
+        }
+    }
+    if ($new !== '' && $new > ok_epp_addDays($expected, 1)) {
+        ok_epp_modulelog($domainName, "ERROR: possible double renewal. The renew with curExpDate {$renewal->cur_exp_date} for {$renewal->years} year(s) should end at"
+            . " {$expected}, but the registry expiry is now {$new}: the registry did not refuse an old curExpDate (RFC 5731 3.2.3). Check the domain"
+            . ' and the registry invoice, and report it to the registry.', 'RenewDomain-DOUBLE-RENEWAL');
+    }
+    return ['success' => true];
 }
 
 function ok_epp_GetContactDetails(array $config, $domainName)
@@ -734,9 +1515,46 @@ function ok_epp_RegisterNameserver(array $config)
         $check = $con->hostCheck($config['nameserver']);
         if (!empty($check['host'][0]['avail'])) {
             $con->hostCreate($config['nameserver'], $config['ipaddress']);
+            return ['success' => true];
         }
-        return ['success' => true];
+        // The host exists: only a success when it already has this address.
+        $addrs = $con->hostInfo(ok_epp_lowerHost($config['nameserver']))['host']['addr'];
+        if (ok_epp_findIp($config['ipaddress'], $addrs) !== null) {
+            return ['success' => true];
+        }
+        throw new EppException('Nameserver ' . ok_epp_lowerHost($config['nameserver']) . ' already exists at the registry with '
+            . ($addrs ? implode(', ', array_map('AllsWeb\\InRegistry\\ok_epp_canonicalIp', $addrs)) : 'no IP address') . ': use Modify Nameserver to change its IP address.');
     });
+}
+
+/**
+ * An IP address in canonical form: IPv6 as RFC 5952 (lower case, "::"),
+ * IPv4 dotted-quad. Anything that is no address comes back trimmed and lower case.
+ * The registry returns IPv6 written out in full (2001:db8:0:0:0:0:0:10).
+ */
+function ok_epp_canonicalIp($ip)
+{
+    $ip = trim((string) $ip);
+    $bin = @inet_pton($ip);
+    if ($bin !== false) {
+        $text = @inet_ntop($bin);
+        if ($text !== false) {
+            return strtolower($text);
+        }
+    }
+    return strtolower($ip);
+}
+
+/** The entry of $addrs (as the registry wrote it) that is the address $ip, or null. */
+function ok_epp_findIp($ip, array $addrs)
+{
+    $want = ok_epp_canonicalIp($ip);
+    foreach ($addrs as $addr) {
+        if (ok_epp_canonicalIp($addr) === $want) {
+            return (string) $addr;
+        }
+    }
+    return null;
 }
 
 function ok_epp_ModifyNameserver(array $config)
@@ -745,7 +1563,19 @@ function ok_epp_ModifyNameserver(array $config)
         return ['error' => 'Empty required parameters values'];
     }
     return ok_epp_withClient($config, function ($con) use ($config) {
-        $con->hostUpdate($config['nameserver'], $config['newipaddress'], $config['currentipaddress']);
+        $name = ok_epp_lowerHost($config['nameserver']);
+        $addrs = $con->hostInfo($name)['host']['addr'];
+        // The registry writes addresses its own way: remove the one it stores, compare canonically.
+        $current = ok_epp_findIp($config['currentipaddress'], $addrs);
+        if ($current === null) {
+            throw new EppException("Nameserver {$name} does not have " . ok_epp_canonicalIp($config['currentipaddress']) . ' at the registry; it has '
+                . ($addrs ? implode(', ', array_map('AllsWeb\\InRegistry\\ok_epp_canonicalIp', $addrs)) : 'no IP address') . '.');
+        }
+        if (ok_epp_canonicalIp($config['currentipaddress']) === ok_epp_canonicalIp($config['newipaddress'])) {
+            return ['success' => true];
+        }
+        $add = ok_epp_findIp($config['newipaddress'], $addrs) === null ? $config['newipaddress'] : null;
+        $con->hostUpdate($name, $add, $current);
         return ['success' => true];
     });
 }
@@ -772,16 +1602,53 @@ function ok_epp_RequestDelete(array $config, $domainName)
 function ok_epp_SyncDomain(array $config, $domainName)
 {
     return ok_epp_withClient($config, function ($con) use ($config, $domainName) {
-        $info = $con->domainInfo($domainName)['domain'];
-        $expiry = ok_epp_paidThrough($config, $info);
+        ModuleTable::ensure();
+        // transferredAway only on definite evidence (README, "Domain sync").
+        try {
+            $info = $con->domainInfo($domainName)['domain'];
+        } catch (EppException $e) {
+            if ($e->getCode() === 2201 && preg_match('/not authori[sz]ed to access (the )?domain object/i', $e->getMessage())) {
+                $check = $con->domainCheck($domainName);
+                $first = isset($check['domain'][0]) ? $check['domain'][0] : null;
+                if ($first !== null && empty($first['avail'])) {
+                    return ok_epp_transferredAway($config, $domainName, 'domain:info refused with 2201 (not authorized to access domain object) and the name exists:'
+                        . ' this registrar no longer sponsors it.');
+                }
+            }
+            throw $e;
+        }
+        $ours = trim((string) ($config['clid'] ?? ''));
+        $sponsor = trim($info['clID']);
+        if ($sponsor !== '' && $ours !== '' && strcasecmp($sponsor, $ours) !== 0) {
+            if ($info['authInfo'] === '') {
+                return ok_epp_transferredAway($config, $domainName, "The registry names {$sponsor} as sponsor, not this registrar ({$ours}).");
+            }
+            ok_epp_modulelog($domainName, "The registry names {$sponsor} as sponsor while the Client ID is {$ours}, but it returned the auth code, which only the sponsor gets: synced as ours.", 'Sync-clID');
+        }
+
+        $expiry = ok_epp_syncExpiry($config, $info, $domainName, true);
         if ($expiry === '') {
             throw new EppException('Empty expDate date for domain: ' . $domainName);
         }
-        if (strtotime($expiry . ' 23:59:59') < time()) {
+        if ($expiry < gmdate('Y-m-d')) {
             return ['expired' => true, 'expirydate' => $expiry];
         }
         return ['active' => true, 'expirydate' => $expiry];
     });
+}
+
+/** ['transferredAway' => true], unless the circuit breaker holds it back (then an error). */
+function ok_epp_transferredAway(array $config, $domainName, $why)
+{
+    if (!TransfersAway::allow($config, $domainName)) {
+        $message = 'Not marked as transferred away: more than ' . TransfersAway::LIMIT . ' domains looked transferred away within 24 hours,'
+            . ' so this check has stopped all such reports. Please check the Client ID setting (it must be written as the registry writes'
+            . ' domain:clID), then save the registrar settings again to reset the check.';
+        ok_epp_modulelog($domainName, $why . ' ' . $message, 'Sync-transferredAway-blocked');
+        throw new EppException($message);
+    }
+    ok_epp_modulelog($domainName, $why . ' Reporting transferredAway.', 'Sync-transferredAway');
+    return ['transferredAway' => true];
 }
 
 /**
@@ -842,14 +1709,18 @@ function ok_epp_TransferDomainSync(array $config, $domainName)
         try {
             $transfer = $con->domainTransfer($domainName, 'query')['domain'];
         } catch (EppException $e) {
-            // Some registries forget the transfer once it completed: the
-            // domain being sponsored by us then means it did complete.
+            // The registry forgets a transfer once it ended (OT&E answers 2301 to the
+            // query). domain:info, sent without an auth code, says how it ended.
             $info = $con->domainInfo($domainName)['domain'];
-            $ours = $info['clID'] !== '' && strcasecmp($info['clID'], (string) ($config['clid'] ?? '')) === 0;
-            if (!$ours || in_array('pendingTransfer', $info['status'], true)) {
+            $ours = $info['clID'] !== '' && strcasecmp(trim($info['clID']), trim((string) ($config['clid'] ?? ''))) === 0;
+            if ($ours && !in_array('pendingTransfer', $info['status'], true)) {
+                $transfer = ['trStatus' => 'serverApproved', 'exDate' => ok_epp_paidThrough($config, $info)];
+            } elseif ($e->getCode() === 2301 && !$ours) {
+                ok_epp_modulelog($domainName, "Transfer query answered 2301 and the registry still names {$info['clID']} as sponsor: the transfer was rejected or cancelled.", 'TransferSync-ended');
+                return ['failed' => true, 'reason' => 'The transfer is no longer pending at the registry (rejected or cancelled by the current registrar).'];
+            } else {
                 throw $e;
             }
-            $transfer = ['trStatus' => 'serverApproved', 'exDate' => ok_epp_paidThrough($config, $info)];
         }
         $trStatus = $transfer['trStatus'];
 
@@ -903,6 +1774,7 @@ function ok_epp_AuthinfoUpdate(array $config, $domainName)
 function ok_epp_GetDomainInformation(array $config, $domainName)
 {
     return ok_epp_withClient($config, function ($con) use ($domainName) {
+        ModuleTable::ensure();
         return $con->domainInfo($domainName)['domain'];
     });
 }
