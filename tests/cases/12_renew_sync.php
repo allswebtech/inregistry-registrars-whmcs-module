@@ -466,3 +466,41 @@ test('ot&e: dates with milliseconds, and a new domain without nameservers (ok, i
     whmcsExpiry('2028-12-12');
     eq('2028-12-12', sync()['expirydate']);
 });
+
+test('renew: a retry the registry refuses with the generic 2400 settles when the target is there', function () {
+    $w = day(20);
+    $r = renewSetup($w, $w);
+    $r->failures['renew:domain'] = ['dropAfter' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
+    ok(isset(renew(1)['error']));
+    // EPP Technical Operations Guide #20016 / #31096: 2400 for an abnormal request.
+    $r->staleCurExpDate = [2400, 'Command failed', 'cannot complete operation'];
+    eq(['success' => true], renew(1), 'retry of a carried-out renewal');
+    eq('done', moduleRows('renew')[0]['state']);
+    eq(plusYears($w, 1), registryExpiry($r));
+
+    // 2400 while the registry is still at curExpDate: kept pending, resent unchanged.
+    $r = renewSetup('2027-01-10', '2027-01-10');
+    $r->failures['renew:domain'] = ['code' => 2400, 'msg' => 'Command failed', 'times' => 1];
+    ok(isset(renew(1)['error']));
+    $rows = moduleRows('renew');
+    eq('pending', end($rows)['state']);
+    eq(['success' => true], renew(1));
+    eq('2028-01-10', registryExpiry($r));
+
+    // 2400 with the registry somewhere else: closed.
+    $r = renewSetup('2027-01-10', '2027-01-10');
+    $r->failures['renew:domain'] = ['drop' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
+    renew(1);
+    $r->domains['example.in']['exDate'] = strtotime('2030-01-10 10:00:00 UTC');
+    $r->staleCurExpDate = [2400, 'Command failed', ''];
+    contains('closed', renew(1)['error']);
+});
+
+test('renew: the stale-curExpDate answer measured on OT&E (2004, no reason) settles a carried-out retry', function () {
+    $r = renewSetup('2027-01-10', '2027-01-10');
+    eq([2004, 'Parameter value range error', ''], $r->staleCurExpDate);
+    $r->failures['renew:domain'] = ['dropAfter' => true, 'times' => 1, 'code' => 0, 'msg' => ''];
+    renew(1);
+    eq(['success' => true], renew(1));
+    contains('Parameter value range error (EPP 2004)', logged('RenewDomain-alreadyDone'));
+});

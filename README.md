@@ -188,14 +188,17 @@ years sent, the years WHMCS asked for, WHMCS's expiry date *W* at that moment, a
 target: *W* plus the years asked for, the date WHMCS will show.
 
 - **A retry of the same renewal is safe.** When the registry's answer is lost (time-out,
-  dropped connection, 2400, 2500–2502) the record stays *pending*. A new call for the
+  dropped connection) the record stays *pending*; so it does after a generic 2400 or
+  2500–2502 while the registry date has not moved. A new call for the
   same renewal, with the same years and the same *W*, sends the same command again with
   the same `curExpDate`. RFC 5731 §3.2.3 defines `curExpDate` for exactly this: it is the
   date the current validity period ends, so that repeated renew commands do not lead to
   several unanticipated renewals, and a server refuses a renew whose `curExpDate` is not
   the current expiry. So the registry carries it out only if the first attempt did not.
-  If the first one did, the registry refuses the retry, the module finds the expected
-  date at the registry, marks the record *done* and answers success.
+  If the first one did, the registry refuses the retry: on OT&E with 2004 *Parameter
+  value range error* and the domain unchanged (measured in December 2026), possibly with
+  the generic 2400. On either answer the module reads the registry date, finds the date
+  the renewal leads to, marks the record *done* and answers success.
 - **Any other renewal starts fresh.** A call with other years or another *W* first
   settles a pending record against the registry: *done* if its renew was carried out,
   *abandoned* if the registry did not move, *closed* otherwise. A definite refusal (any

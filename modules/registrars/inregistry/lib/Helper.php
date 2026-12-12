@@ -1281,14 +1281,18 @@ function ok_epp_sendRenewal($con, $domainName, $renewal)
         $answer = $con->domainRenew($domainName, (int) $renewal->years, (string) $renewal->cur_exp_date);
     } catch (EppException $e) {
         $code = $e->getCode();
-        if ($code < 2000 || in_array($code, [2400, 2500, 2501, 2502], true)) {
-            ok_epp_modulelog($domainName, 'No definite answer to the renew (' . $e->getMessage() . '): kept as pending; the same renewal resends it with the same curExpDate.', 'RenewDomain-pending');
+        $pendingNote = 'No definite answer to the renew (' . $e->getMessage() . '): kept as pending; the same renewal resends it with the same curExpDate.';
+        if ($code < 2000) {
+            ok_epp_modulelog($domainName, $pendingNote, 'RenewDomain-pending');
             throw $e;
         }
-        // A definite refusal: did an earlier attempt already get the registry there?
+        // Refused: with 2004 for a stale curExpDate (measured on OT&E), or with a generic 2400
+        // or 2500-2502. Did an earlier attempt already get the registry there?
+        $generic = in_array($code, [2400, 2500, 2501, 2502], true);
         try {
             $now = ok_epp_datePart($con->domainInfo($domainName)['domain']['exDate']);
         } catch (EppException $ignored) {
+            ok_epp_modulelog($domainName, $pendingNote, 'RenewDomain-pending');
             throw $e; // unknown: the row stays pending
         }
         if (ok_epp_sameDay($now, $expected)) {
@@ -1298,6 +1302,10 @@ function ok_epp_sendRenewal($con, $domainName, $renewal)
             return ['success' => true];
         }
         if ($now === (string) $renewal->cur_exp_date) {
+            if ($generic) {
+                ok_epp_modulelog($domainName, $pendingNote, 'RenewDomain-pending');
+                throw $e; // not a definite refusal: the same renewal resends it
+            }
             Renewals::setState($renewal->id, 'failed');
             throw $e;
         }
