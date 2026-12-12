@@ -1023,6 +1023,52 @@ function ok_epp_errorMessage($e)
     return Area::isAdmin() ? 'Module error: ' . $e->getMessage() : 'The domain registry module failed. Please try again later.';
 }
 
+/**
+ * The exception to throw to WHMCS in place of $e: class $class, the message
+ * of $e (with $secrets masked), no previous exception, and a trace without
+ * call arguments. With zend.exception_ignore_args=0 a trace holds every
+ * function's arguments, among them WHMCS's own frames with the registrar
+ * settings (password, pass phrase) and auth codes, and WHMCS writes such
+ * traces to its logs.
+ */
+function ok_epp_safeException(\Throwable $e, $class, $prefix = '', array $secrets = [])
+{
+    $safe = new $class(ok_epp_maskSecrets($prefix . $e->getMessage(), $secrets));
+    ok_epp_dropTraceArgs($safe);
+    return $safe;
+}
+
+/** Removes the call arguments from the trace of $e (in place). */
+function ok_epp_dropTraceArgs(\Throwable $e)
+{
+    try {
+        $prop = new \ReflectionProperty($e instanceof \Error ? \Error::class : \Exception::class, 'trace');
+        if (PHP_VERSION_ID < 80100) {
+            $prop->setAccessible(true);
+        }
+        $frames = [];
+        foreach ((array) $prop->getValue($e) as $frame) {
+            unset($frame['args']);
+            $frames[] = $frame;
+        }
+        $prop->setValue($e, $frames);
+    } catch (\Throwable $ignored) {
+        // Never worse than the original exception.
+    }
+}
+
+/** The secrets in WHMCS module params: password, pass phrase, auth code. */
+function ok_epp_paramSecrets($params)
+{
+    $out = [];
+    foreach (['pw', 'passphrase', 'transfersecret', 'eppcode'] as $key) {
+        if (is_array($params) && isset($params[$key]) && is_scalar($params[$key]) && (string) $params[$key] !== '') {
+            $out[] = (string) $params[$key];
+        }
+    }
+    return $out;
+}
+
 /** Connection failures have no EPP exchange to log: write their full text to the Module Log. */
 function ok_epp_logConnectFailure($e)
 {

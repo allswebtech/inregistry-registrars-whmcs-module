@@ -55,6 +55,7 @@ function test($name, callable $fn)
     \WHMCS\Database\Capsule::$failCreate = null;
     \WHMCS\Database\Capsule::$failAlter = null;
     \WHMCS\Database\Capsule::$beforeCreate = null;
+    \WHMCS\Database\Capsule::$failTable = [];
     FakeRegistry::$millis = '.0';
     ClientFactory::$factory = null;
     \AllsWeb\InRegistry\WhmcsExpiry::$resolver = null;

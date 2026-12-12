@@ -65,8 +65,14 @@ namespace WHMCS\Database {
         /** called at the start of create(): a parallel request creating the table */
         public static $beforeCreate = null;
 
+        /** table name => Throwable thrown by table($name) (a database failure) */
+        public static $failTable = [];
+
         public static function table($name)
         {
+            if (isset(self::$failTable[$name])) {
+                throw self::$failTable[$name];
+            }
             return new CapsuleQuery($name);
         }
 
