@@ -49,13 +49,58 @@ namespace WHMCS\Exception\Module {
 }
 
 namespace WHMCS\Database {
+    /** In-memory stand-in for the Illuminate query and schema builders WHMCS exposes. */
     class Capsule
     {
         public static $tables = [];
+        /** table name => list of [method, args] of its create() blueprint */
+        public static $schemas = [];
+        /** set to an exception to make the next schema()->create() fail */
+        public static $failCreate = null;
 
         public static function table($name)
         {
             return new CapsuleQuery($name);
+        }
+
+        public static function schema()
+        {
+            return new CapsuleSchema();
+        }
+    }
+
+    class CapsuleSchema
+    {
+        public function hasTable($name)
+        {
+            return isset(Capsule::$schemas[$name]);
+        }
+
+        public function create($name, callable $fn)
+        {
+            if (Capsule::$failCreate !== null) {
+                $e = Capsule::$failCreate;
+                Capsule::$failCreate = null;
+                throw $e;
+            }
+            if (isset(Capsule::$schemas[$name])) {
+                throw new \RuntimeException("Table {$name} already exists");
+            }
+            $blueprint = new CapsuleBlueprint();
+            $fn($blueprint);
+            Capsule::$schemas[$name] = $blueprint->calls;
+            Capsule::$tables[$name] = Capsule::$tables[$name] ?? [];
+        }
+    }
+
+    class CapsuleBlueprint
+    {
+        public $calls = [];
+
+        public function __call($method, $args)
+        {
+            $this->calls[] = [$method, $args];
+            return $this;
         }
     }
 
@@ -63,15 +108,33 @@ namespace WHMCS\Database {
     {
         private $name;
         private $where = [];
+        private $order = [];
+        private $limit = null;
 
         public function __construct($name)
         {
             $this->name = $name;
         }
 
-        public function where($column, $value)
+        public function where($column, $op, $value = null)
         {
-            $this->where[$column] = $value;
+            if (func_num_args() === 2) {
+                $value = $op;
+                $op = '=';
+            }
+            $this->where[] = [$column, $op, $value];
+            return $this;
+        }
+
+        public function orderBy($column, $direction = 'asc')
+        {
+            $this->order[] = [$column, strtolower($direction)];
+            return $this;
+        }
+
+        public function limit($n)
+        {
+            $this->limit = (int) $n;
             return $this;
         }
 
@@ -80,14 +143,31 @@ namespace WHMCS\Database {
             $out = [];
             foreach (Capsule::$tables[$this->name] ?? [] as $i => $row) {
                 $ok = true;
-                foreach ($this->where as $c => $v) {
-                    if (!isset($row[$c]) || $row[$c] != $v) {
-                        $ok = false;
+                foreach ($this->where as $w) {
+                    list($c, $op, $v) = $w;
+                    $have = $row[$c] ?? null;
+                    switch ($op) {
+                        case '=': $ok = $ok && $have !== null && $have == $v; break;
+                        case '!=': $ok = $ok && $have != $v; break;
+                        case '>=': $ok = $ok && $have !== null && $have >= $v; break;
+                        case '<=': $ok = $ok && $have !== null && $have <= $v; break;
+                        case '>': $ok = $ok && $have !== null && $have > $v; break;
+                        case '<': $ok = $ok && $have !== null && $have < $v; break;
+                        default: throw new \InvalidArgumentException("operator {$op}");
                     }
                 }
                 if ($ok) {
                     $out[$i] = $row;
                 }
+            }
+            foreach (array_reverse($this->order) as $o) {
+                uasort($out, function ($a, $b) use ($o) {
+                    $cmp = ($a[$o[0]] ?? null) <=> ($b[$o[0]] ?? null);
+                    return $o[1] === 'desc' ? -$cmp : $cmp;
+                });
+            }
+            if ($this->limit !== null) {
+                $out = array_slice($out, 0, $this->limit, true);
             }
             return $out;
         }
@@ -106,12 +186,38 @@ namespace WHMCS\Database {
             return $row === false ? null : (object) $row;
         }
 
+        public function get($columns = ['*'])
+        {
+            return array_values(array_map(function ($row) {
+                return (object) $row;
+            }, $this->rows()));
+        }
+
+        public function count()
+        {
+            return count($this->rows());
+        }
+
+        public function insertGetId(array $values)
+        {
+            if (!isset(Capsule::$schemas[$this->name]) && strpos($this->name, 'mod_') === 0) {
+                throw new \RuntimeException("Table {$this->name} does not exist");
+            }
+            $id = 1;
+            foreach (Capsule::$tables[$this->name] ?? [] as $row) {
+                $id = max($id, (int) ($row['id'] ?? 0) + 1);
+            }
+            Capsule::$tables[$this->name][] = array_merge(['id' => $id], $values);
+            return $id;
+        }
+
         public function update(array $values)
         {
-            foreach (array_keys($this->rows()) as $i) {
+            $rows = $this->rows();
+            foreach (array_keys($rows) as $i) {
                 Capsule::$tables[$this->name][$i] = array_merge(Capsule::$tables[$this->name][$i], $values);
             }
-            return count($this->rows());
+            return count($rows);
         }
     }
 }

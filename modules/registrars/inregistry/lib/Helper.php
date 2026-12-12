@@ -318,15 +318,68 @@ final class WhmcsExpiry
     }
 }
 
+/** Days from 'Y-m-d' $a to 'Y-m-d' $b (negative when $b is earlier). */
+function ok_epp_dayDiff($a, $b)
+{
+    $utc = new \DateTimeZone('UTC');
+    $diff = (new \DateTime($a . ' 00:00:00', $utc))->diff(new \DateTime($b . ' 00:00:00', $utc));
+    return $diff->invert ? -$diff->days : $diff->days;
+}
+
+/**
+ * True when two 'Y-m-d' dates are the same date, one day either way: the
+ * registry's UTC date and a date WHMCS stored in the server's time zone (1.x
+ * did) can differ by one day for the same instant.
+ */
+function ok_epp_sameDay($a, $b)
+{
+    return $a !== '' && $b !== '' && abs(ok_epp_dayDiff($a, $b)) <= 1;
+}
+
+/** 'Y-m-d' plus whole years; 29 February becomes 28 February in a common year. */
+function ok_epp_addYears($date, $years)
+{
+    list($y, $m, $d) = array_map('intval', explode('-', $date));
+    $y += (int) $years;
+    if (!checkdate($m, $d, $y)) {
+        $d = 28;
+    }
+    return sprintf('%04d-%02d-%02d', $y, $m, $d);
+}
+
+/** 'Y-m-d' plus days. */
+function ok_epp_addDays($date, $days)
+{
+    $dt = new \DateTime($date . ' 00:00:00', new \DateTimeZone('UTC'));
+    $dt->modify(((int) $days >= 0 ? '+' : '') . (int) $days . ' days');
+    return $dt->format('Y-m-d');
+}
+
+/**
+ * Whole years the registry date is past the WHMCS date: k >= 1 when the
+ * registry date is the WHMCS date plus exactly k years (one day either way),
+ * else 0. Dates of one domain differ by whole years; any other gap is no
+ * renewed year.
+ */
+function ok_epp_registryYearsAhead($registry, $whmcs)
+{
+    if ($registry === '' || $whmcs === '' || $registry <= $whmcs) {
+        return 0;
+    }
+    $years = (int) substr($registry, 0, 4) - (int) substr($whmcs, 0, 4);
+    foreach ([$years, $years - 1, $years + 1] as $k) {
+        if ($k >= 1 && ok_epp_sameDay($registry, ok_epp_addYears($whmcs, $k))) {
+            return $k;
+        }
+    }
+    return 0;
+}
+
 /**
  * The registry auto-renews on the expiry date (+1 year) and keeps the domain
  * in the RFC 3915 autoRenewPeriod grace for 45 days; that year is charged
- * only later. It counts as paid ("accepted") once WHMCS's own expiry date W
- * has caught up with it: W known and W >= E - 183 days (E = registry exDate).
- *
- * Returns true when the domain is in autoRenewPeriod and that year is NOT
- * accepted yet (W unknown or older): then the paid-through date is E - 1 year
- * and the first renewed year needs no registry command.
+ * only later. True when the domain is in autoRenewPeriod and WHMCS does not
+ * have that year yet: W unknown, or W earlier than E and not the same date.
  */
 function ok_epp_autoRenewUnpaid($exDate, array $rgpStatus, $whmcsExpiry)
 {
@@ -338,32 +391,7 @@ function ok_epp_autoRenewUnpaid($exDate, array $rgpStatus, $whmcsExpiry)
     if ($e === '' || $w === '') {
         return true;
     }
-    $threshold = new \DateTime($e . ' 00:00:00', new \DateTimeZone('UTC'));
-    $threshold->modify('-183 days');
-    return $w < $threshold->format('Y-m-d');
-}
-
-/**
- * Whole years (at most $max) by which the registry date $registry is past the
- * WHMCS date $whmcs, counting a year once the registry is within 183 days of it
- * (dates of one domain differ by whole years; the slack absorbs time-zone and
- * leap-day differences). Both 'Y-m-d'.
- */
-function ok_epp_yearsAhead($registry, $whmcs, $max)
-{
-    $utc = new \DateTimeZone('UTC');
-    $e = new \DateTime($registry . ' 00:00:00', $utc);
-    $ahead = 0;
-    while ($ahead < (int) $max) {
-        $threshold = new \DateTime($whmcs . ' 00:00:00', $utc);
-        $threshold->modify('+' . ($ahead + 1) . ' years');
-        $threshold->modify('-183 days');
-        if ($e < $threshold) {
-            break;
-        }
-        $ahead++;
-    }
-    return $ahead;
+    return $w < $e && !ok_epp_sameDay($w, $e);
 }
 
 /**
@@ -384,30 +412,188 @@ function ok_epp_expiryDate($exDate, $unpaidAutoRenew = false)
 }
 
 /**
- * Expiry date to report to WHMCS (Sync, domain page). The registry renews
- * .IN domains itself on their expiry date and bills the registrar, so a
- * registry date past WHMCS's date says nothing about what the customer paid.
- * When WHMCS's date has passed and the registry is at least a year further,
- * WHMCS's own date is kept (the domain shows expired until the customer
- * renews; that renewal sends no renew for the years the registry has).
- * Otherwise the paid-through date of ok_epp_paidThrough().
+ * Expiry date to report to WHMCS (Sync, domain page), from the registry date
+ * R and WHMCS's stored date W (README, "Domain sync"):
+ * R = W (one day either way): R. R < W: R, with a warning. R > W: R when a
+ * renewal this module recorded has R as its target, or when W is more than a
+ * day ahead (renewed in the registrar console); otherwise the registry renewed
+ * the domain itself and the customer has not paid: W. W unknown: R, or R - 1
+ * year in autoRenewPeriod.
  */
 function ok_epp_syncExpiry(array $params, array $info, $domainName = '')
 {
-    $whmcs = WhmcsExpiry::get($params);
     $registry = ok_epp_datePart($info['exDate']);
-    if ($whmcs !== '' && $registry !== '' && $whmcs < gmdate('Y-m-d') && ok_epp_yearsAhead($registry, $whmcs, 1) > 0) {
-        ok_epp_modulelog($domainName, "WHMCS expiry {$whmcs} has passed and the registry expiry {$registry} is later: the registry renewed"
-            . " the domain, the customer has not paid for it in WHMCS. Reporting {$whmcs} (expired).", 'Sync-unpaidRenewal');
-        return $whmcs;
+    $whmcs = WhmcsExpiry::get($params);
+    if ($registry === '') {
+        return '';
     }
-    return ok_epp_expiryDate($info['exDate'], ok_epp_autoRenewUnpaid($info['exDate'], $info['rgpStatus'], $whmcs));
+    if ($whmcs === '') {
+        return ok_epp_expiryDate($registry, ok_epp_autoRenewUnpaid($registry, $info['rgpStatus'], ''));
+    }
+    if (ok_epp_sameDay($registry, $whmcs)) {
+        return $registry;
+    }
+    if ($registry < $whmcs) {
+        ok_epp_modulelog($domainName, "WHMCS expiry {$whmcs} is later than the registry expiry {$registry}: WHMCS counts more than the registry has. Reporting {$registry}.", 'Sync-registryBehind');
+        return $registry;
+    }
+    if (Renewals::withTarget($params, $domainName, $registry) !== null) {
+        return $registry; // our renew
+    }
+    if ($whmcs > ok_epp_addDays(gmdate('Y-m-d'), 1)) {
+        ok_epp_modulelog($domainName, "Registry expiry {$registry} is later than the WHMCS expiry {$whmcs}, which is still ahead, and this module sent no renew for it:"
+            . " renewed in the registrar console. Reporting {$registry}.", 'Sync-consoleRenewal');
+        return $registry;
+    }
+    ok_epp_modulelog($domainName, "WHMCS expiry {$whmcs} is today or past and the registry expiry {$registry} is later: the registry renewed the domain itself,"
+        . " the customer has not paid for it in WHMCS. Reporting {$whmcs}.", 'Sync-unpaidRenewal');
+    return $whmcs;
 }
 
 /** Paid-through date for a domainInfo result, using WHMCS's stored expiry. */
 function ok_epp_paidThrough(array $params, array $info)
 {
     return ok_epp_expiryDate($info['exDate'], ok_epp_autoRenewUnpaid($info['exDate'], $info['rgpStatus'], WhmcsExpiry::get($params)));
+}
+
+// ----------------------------------------------------------------------
+// The module's table (mod_inregistry): renewals sent, transfers away seen
+// ----------------------------------------------------------------------
+
+final class ModuleTable
+{
+    const NAME = 'mod_inregistry';
+
+    /** Creates the table when it does not exist yet. Throws when that fails. */
+    public static function ensure()
+    {
+        try {
+            if (!class_exists('\WHMCS\Database\Capsule')) {
+                throw new \RuntimeException('the WHMCS database is not available');
+            }
+            $schema = \WHMCS\Database\Capsule::schema();
+            if ($schema->hasTable(self::NAME)) {
+                return;
+            }
+            try {
+                $schema->create(self::NAME, function ($table) {
+                    $table->increments('id');
+                    $table->string('kind', 16); // renew | away
+                    $table->unsignedInteger('domainid')->default(0);
+                    $table->string('domain', 255);
+                    $table->date('cur_exp_date')->nullable();
+                    $table->unsignedTinyInteger('years')->default(0);
+                    $table->date('target_exp_date')->nullable();
+                    $table->string('state', 16); // pending | done | closed | flagged
+                    $table->dateTime('created_at');
+                    $table->dateTime('updated_at');
+                    $table->index(['domain', 'kind']);
+                });
+            } catch (\Throwable $e) {
+                if (!$schema->hasTable(self::NAME)) { // created by a parallel request: fine
+                    throw $e;
+                }
+            }
+        } catch (\Throwable $e) {
+            throw new EppException('Could not create the module table ' . self::NAME . ' in the WHMCS database (' . $e->getMessage() . '). Nothing was sent to the registry.');
+        }
+    }
+
+    public static function query(array $params, $domainName, $kind)
+    {
+        self::ensure();
+        $q = \WHMCS\Database\Capsule::table(self::NAME)->where('kind', $kind)->where('domain', strtolower((string) $domainName));
+        $domainId = (int) ($params['domainid'] ?? 0);
+        if ($domainId > 0) {
+            $q->where('domainid', $domainId);
+        }
+        return $q;
+    }
+
+    public static function insert(array $params, $domainName, array $row)
+    {
+        self::ensure();
+        $now = gmdate('Y-m-d H:i:s');
+        return \WHMCS\Database\Capsule::table(self::NAME)->insertGetId(array_merge([
+            'domainid' => (int) ($params['domainid'] ?? 0),
+            'domain' => strtolower((string) $domainName),
+            'cur_exp_date' => null,
+            'years' => 0,
+            'target_exp_date' => null,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ], $row));
+    }
+}
+
+/**
+ * Renewals this module sent or settled, so a retry after a lost answer reuses
+ * the curExpDate of the first attempt and the registry cannot renew twice.
+ */
+final class Renewals
+{
+    public static function pending(array $params, $domainName)
+    {
+        return ModuleTable::query($params, $domainName, 'renew')->where('state', 'pending')->orderBy('id', 'desc')->first();
+    }
+
+    public static function get($id)
+    {
+        ModuleTable::ensure();
+        return \WHMCS\Database\Capsule::table(ModuleTable::NAME)->where('id', (int) $id)->first();
+    }
+
+    public static function add(array $params, $domainName, $cur, $years, $target, $state)
+    {
+        return ModuleTable::insert($params, $domainName, [
+            'kind' => 'renew', 'cur_exp_date' => $cur, 'years' => (int) $years, 'target_exp_date' => $target, 'state' => $state,
+        ]);
+    }
+
+    public static function setState($id, $state)
+    {
+        \WHMCS\Database\Capsule::table(ModuleTable::NAME)->where('id', (int) $id)->update(['state' => $state, 'updated_at' => gmdate('Y-m-d H:i:s')]);
+    }
+
+    /** A pending or done renewal whose target is $date (one day either way), or null. */
+    public static function withTarget(array $params, $domainName, $date)
+    {
+        foreach (ModuleTable::query($params, $domainName, 'renew')->orderBy('id', 'desc')->limit(50)->get() as $row) {
+            if (in_array($row->state, ['pending', 'done'], true) && ok_epp_sameDay((string) $row->target_exp_date, $date)) {
+                return $row;
+            }
+        }
+        return null;
+    }
+}
+
+/**
+ * Circuit breaker of transferredAway: more domains than a real transfer-out
+ * brings within 24 hours points at a Client ID written differently from the
+ * registry's domain:clID, not at transfers.
+ */
+final class TransfersAway
+{
+    const LIMIT = 3;
+
+    /** True (and recorded) when $domainName may be reported as transferred away. */
+    public static function allow(array $params, $domainName)
+    {
+        ModuleTable::ensure();
+        $since = gmdate('Y-m-d H:i:s', time() - 86400);
+        $domains = [];
+        foreach (\WHMCS\Database\Capsule::table(ModuleTable::NAME)->where('kind', 'away')->where('created_at', '>=', $since)->get() as $row) {
+            $domains[strtolower((string) $row->domain)] = true;
+        }
+        if (isset($domains[strtolower((string) $domainName)])) {
+            return true;
+        }
+        if (count($domains) >= self::LIMIT) {
+            return false;
+        }
+        ModuleTable::insert($params, $domainName, ['kind' => 'away', 'state' => 'flagged']);
+        return true;
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -919,35 +1105,79 @@ function ok_epp_TransferDomain(array $config, $domainName, $transferSecret)
 function ok_epp_RenewDomain(array $config, $domainName)
 {
     return ok_epp_withClient($config, function ($con) use ($config, $domainName) {
-        $period = isset($config['regperiod']) && is_numeric($config['regperiod']) ? (int) $config['regperiod'] : 1;
-        $info = $con->domainInfo($domainName)['domain'];
-        $whmcs = WhmcsExpiry::get($config);
-        $registry = ok_epp_datePart($info['exDate']);
+        $period = isset($config['regperiod']) && is_numeric($config['regperiod']) ? max(1, (int) $config['regperiod']) : 1;
 
-        if ($whmcs !== '' && $registry !== '') {
-            // Years the registry is already past WHMCS's date count as paid now: a renew
-            // whose answer was lost, an auto-renewal, a renewal in the registrar console.
-            $ahead = ok_epp_yearsAhead($registry, $whmcs, $period);
-            if ($ahead > 0) {
-                $rest = $period - $ahead;
-                ok_epp_modulelog($domainName, "Registry expiry {$registry} is already {$ahead} year(s) past the WHMCS expiry {$whmcs}: "
-                    . ($rest > 0 ? "renewing {$rest} of {$period} year(s)." : "no renew command sent for {$period} year(s)."), 'RenewDomain-alreadyRenewed');
-                if ($rest <= 0) {
-                    return ['success' => true];
-                }
-                $period = $rest;
-            }
-        } elseif (ok_epp_autoRenewUnpaid($info['exDate'], $info['rgpStatus'], $whmcs)) {
-            // WHMCS's date unknown: an auto-renewed year counts as the first year paid now.
-            if ($period <= 1) {
-                ok_epp_modulelog($domainName, 'Registry auto-renewal (autoRenewPeriod) accepted as this renewal; no renew command sent.', 'RenewDomain-autoRenew');
-                return ['success' => true];
-            }
-            $period--;
+        // A renewal whose answer was lost: send it again exactly as recorded.
+        $pending = Renewals::pending($config, $domainName);
+        if ($pending !== null) {
+            ok_epp_modulelog($domainName, "Retrying the renewal recorded on {$pending->created_at} UTC with its curExpDate {$pending->cur_exp_date} and"
+                . " {$pending->years} year(s): the registry carries it out only if the first attempt did not.", 'RenewDomain-retry');
+            return ok_epp_sendRenewal($con, $domainName, $pending);
         }
-        $con->domainRenew($domainName, $period, $info['exDate']);
-        return ['success' => true];
+
+        $info = $con->domainInfo($domainName)['domain'];
+        $registry = ok_epp_datePart($info['exDate']);
+        if ($registry === '') {
+            throw new EppException("The registry returned no expiry date for {$domainName}: nothing renewed.");
+        }
+        $whmcs = WhmcsExpiry::get($config);
+        $years = $period;
+        if ($whmcs !== '') {
+            // Years the registry already has past WHMCS's date (its own auto-renewal, a
+            // renewal in the registrar console) are the ones being paid now.
+            $ahead = ok_epp_registryYearsAhead($registry, $whmcs);
+            if ($ahead > 0) {
+                $years = max(0, $period - $ahead);
+                ok_epp_modulelog($domainName, "Registry expiry {$registry} is {$ahead} year(s) past the WHMCS expiry {$whmcs}: "
+                    . ($years > 0 ? "renewing {$years} of {$period} year(s)." : "no renew command sent for {$period} year(s)."), 'RenewDomain-alreadyRenewed');
+            }
+        } elseif (ok_epp_autoRenewUnpaid($registry, $info['rgpStatus'], '')) {
+            $years = $period - 1;
+            ok_epp_modulelog($domainName, 'Registry auto-renewal (autoRenewPeriod) accepted as the first renewed year'
+                . ($years > 0 ? "; renewing {$years} more." : '; no renew command sent.'), 'RenewDomain-autoRenew');
+        }
+
+        if ($years <= 0) {
+            Renewals::add($config, $domainName, $registry, 0, $registry, 'done');
+            return ['success' => true];
+        }
+        // Recorded before it is sent, so a retry finds it whatever happens to the answer.
+        $id = Renewals::add($config, $domainName, $registry, $years, ok_epp_addYears($registry, $years), 'pending');
+        return ok_epp_sendRenewal($con, $domainName, Renewals::get($id));
     });
+}
+
+/** Sends a recorded renewal and settles its record. */
+function ok_epp_sendRenewal($con, $domainName, $renewal)
+{
+    try {
+        $con->domainRenew($domainName, (int) $renewal->years, (string) $renewal->cur_exp_date);
+    } catch (EppException $e) {
+        if ($e->getCode() < 2000) {
+            ok_epp_modulelog($domainName, 'No answer to the renew (' . $e->getMessage() . '): kept as pending; the next attempt sends it again with the same curExpDate.', 'RenewDomain-pending');
+            throw $e;
+        }
+        // Refused: did an earlier attempt already get the registry to the target?
+        try {
+            $now = ok_epp_datePart($con->domainInfo($domainName)['domain']['exDate']);
+        } catch (EppException $ignored) {
+            throw $e;
+        }
+        if (ok_epp_sameDay($now, (string) $renewal->target_exp_date)) {
+            Renewals::setState($renewal->id, 'done');
+            ok_epp_modulelog($domainName, "The registry refused the renew (" . $e->getMessage() . ") and its expiry is already {$now}, the target of this renewal:"
+                . ' an earlier attempt was carried out. No second renew sent.', 'RenewDomain-alreadyDone');
+            return ['success' => true];
+        }
+        if ($now !== (string) $renewal->cur_exp_date) {
+            Renewals::setState($renewal->id, 'closed');
+            throw new EppException($e->getMessage() . " The registry expiry is now {$now}, neither {$renewal->cur_exp_date} nor {$renewal->target_exp_date}:"
+                . " this renewal attempt is closed, the next one starts from {$now}.", $e->getCode(), $e);
+        }
+        throw $e; // nothing changed at the registry: the record stays for the retry
+    }
+    Renewals::setState($renewal->id, 'done');
+    return ['success' => true];
 }
 
 function ok_epp_GetContactDetails(array $config, $domainName)
@@ -1103,35 +1333,51 @@ function ok_epp_RequestDelete(array $config, $domainName)
 function ok_epp_SyncDomain(array $config, $domainName)
 {
     return ok_epp_withClient($config, function ($con) use ($config, $domainName) {
-        // Transferred to another registrar: domain:info refused with 2201 (EPP Technical
-        // Operations Guide #20007), or answered with another sponsor and, as RFC 5731
-        // gives it only to the sponsor, without the auth code. Any other error stays an error.
+        // transferredAway only on definite evidence (README, "Domain sync").
         try {
             $info = $con->domainInfo($domainName)['domain'];
         } catch (EppException $e) {
-            if ($e->getCode() === 2201) {
-                ok_epp_modulelog($domainName, 'domain:info refused with 2201 (authorization error): this registrar no longer sponsors the domain. Reporting transferredAway.', 'Sync-transferredAway');
-                return ['transferredAway' => true];
+            if ($e->getCode() === 2201 && preg_match('/not authori[sz]ed to access (the )?domain object/i', $e->getMessage())) {
+                $check = $con->domainCheck($domainName);
+                $first = isset($check['domain'][0]) ? $check['domain'][0] : null;
+                if ($first !== null && empty($first['avail'])) {
+                    return ok_epp_transferredAway($config, $domainName, 'domain:info refused with 2201 (not authorized to access domain object) and the name exists:'
+                        . ' this registrar no longer sponsors it.');
+                }
             }
             throw $e;
         }
         $ours = trim((string) ($config['clid'] ?? ''));
-        if ($info['clID'] !== '' && $ours !== '' && strcasecmp($info['clID'], $ours) !== 0) {
+        $sponsor = trim($info['clID']);
+        if ($sponsor !== '' && $ours !== '' && strcasecmp($sponsor, $ours) !== 0) {
             if ($info['authInfo'] === '') {
-                ok_epp_modulelog($domainName, "The registry names {$info['clID']} as sponsor, not this registrar ({$ours}). Reporting transferredAway.", 'Sync-transferredAway');
-                return ['transferredAway' => true];
+                return ok_epp_transferredAway($config, $domainName, "The registry names {$sponsor} as sponsor, not this registrar ({$ours}).");
             }
-            ok_epp_modulelog($domainName, "The registry names {$info['clID']} as sponsor while the Client ID is {$ours}, but it returned the auth code, which only the sponsor gets: synced as ours.", 'Sync-clID');
+            ok_epp_modulelog($domainName, "The registry names {$sponsor} as sponsor while the Client ID is {$ours}, but it returned the auth code, which only the sponsor gets: synced as ours.", 'Sync-clID');
         }
+
         $expiry = ok_epp_syncExpiry($config, $info, $domainName);
         if ($expiry === '') {
             throw new EppException('Empty expDate date for domain: ' . $domainName);
         }
-        if (strtotime($expiry . ' 23:59:59') < time()) {
+        if ($expiry < gmdate('Y-m-d')) {
             return ['expired' => true, 'expirydate' => $expiry];
         }
         return ['active' => true, 'expirydate' => $expiry];
     });
+}
+
+/** ['transferredAway' => true], unless the circuit breaker holds it back (then an error). */
+function ok_epp_transferredAway(array $config, $domainName, $why)
+{
+    if (!TransfersAway::allow($config, $domainName)) {
+        $message = 'Not marked as transferred away: ' . TransfersAway::LIMIT . ' domains were already marked in the last 24 hours, more than'
+            . ' a real transfer-out usually brings. Please check the Client ID setting: it must be written as the registry writes domain:clID.';
+        ok_epp_modulelog($domainName, $why . ' ' . $message . ' (check the Client ID setting)', 'Sync-transferredAway-blocked');
+        throw new EppException(str_replace('Please check', 'Check', $message) . ' (check the Client ID setting)');
+    }
+    ok_epp_modulelog($domainName, $why . ' Reporting transferredAway.', 'Sync-transferredAway');
+    return ['transferredAway' => true];
 }
 
 /**

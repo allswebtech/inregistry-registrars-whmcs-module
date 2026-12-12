@@ -51,6 +51,8 @@ function test($name, callable $fn)
     $GLOBALS['__modulelog'] = [];
     $GLOBALS['__clients'] = [];
     \WHMCS\Database\Capsule::$tables = [];
+    \WHMCS\Database\Capsule::$schemas = [];
+    \WHMCS\Database\Capsule::$failCreate = null;
     ClientFactory::$factory = null;
     \AllsWeb\InRegistry\WhmcsExpiry::$resolver = null;
     if (class_exists('\AllsWeb\InRegistry\WebRoots')) {

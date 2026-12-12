@@ -201,6 +201,12 @@ class FakeRegistry
                 if (!empty($f['drop'])) {
                     return null;
                 }
+                if (!empty($f['dropAfter'])) {
+                    // The command is carried out, then the connection drops before the answer.
+                    $method = 'on' . ucfirst($verb) . ucfirst($object);
+                    $this->$method($xp, $cmd, $objNode);
+                    return null;
+                }
                 return $this->error($f['code'], $f['msg'], $f['reason'] ?? '', $f['value'] ?? '');
             }
         }

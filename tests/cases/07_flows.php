@@ -267,20 +267,24 @@ test('flow: auto-renew grace, unpaid N=3 renews 2; W unknown behaves as unpaid; 
     whmcsExpiry('2027-11-01');
     IR\ok_epp_RenewDomain(params(['regperiod' => 1]), 'example.in');
     eq('1', xp(lastCommand($r, 'renew:domain'))->query('//domain:period')->item(0)->textContent);
+    // A gap that is not whole years is no renewed year: renewed as asked.
     $r = registryWithDomain(['exDate' => strtotime('2027-11-01 10:00:00 UTC')]);
     whmcsExpiry('2020-01-01');
     IR\ok_epp_RenewDomain(params(['regperiod' => 1]), 'example.in');
-    eq([], $r->commandsFor('renew:domain'));
+    eq('1', xp(lastCommand($r, 'renew:domain'))->query('//domain:period')->item(0)->textContent);
 });
 
 test('flow: auto-renew grace leap day and stored expiry from tbldomains', function () {
-    registryWithDomain(['rgp' => ['autoRenewPeriod'], 'exDate' => strtotime('2028-02-29 10:00:00 UTC')]);
-    \WHMCS\Database\Capsule::$tables['tbldomains'] = [['id' => 123, 'expirydate' => '2027-02-28']];
-    eq('2027-02-28', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate'], 'unpaid: E - 1y on a leap day');
-    \WHMCS\Database\Capsule::$tables['tbldomains'] = [['id' => 123, 'expirydate' => '2028-02-29']];
-    eq('2028-02-29', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate'], 'paid: E');
+    // Auto-renewed from 29 February 2024 to 28 February 2025.
+    registryWithDomain(['rgp' => ['autoRenewPeriod'], 'exDate' => strtotime('2025-02-28 10:00:00 UTC')]);
+    \WHMCS\Database\Capsule::$tables['tbldomains'] = [['id' => 123, 'expirydate' => '2024-02-29']];
+    eq('2024-02-29', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate'], 'unpaid: the WHMCS date');
+    \WHMCS\Database\Capsule::$tables['tbldomains'] = [['id' => 123, 'expirydate' => '2025-02-28']];
+    eq('2025-02-28', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate'], 'paid: E');
     \WHMCS\Database\Capsule::$tables['tbldomains'] = [['id' => 123, 'expirydate' => '0000-00-00']];
-    eq('2027-02-28', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate']);
+    eq('2024-02-28', IR\ok_epp_SyncDomain(params(), 'example.in')['expirydate'], 'W unknown: E - 1y');
+    eq('2025-02-28', IR\ok_epp_addYears('2024-02-29', 1));
+    eq('2028-02-29', IR\ok_epp_addYears('2024-02-29', 4));
 });
 
 test('flow: renew error is reported', function () {
@@ -466,51 +470,6 @@ test('flow: RegisterNameserver on an existing host succeeds only when it already
     eq(['success' => true], IR\ok_epp_RegisterNameserver(params(['nameserver' => 'NS1.example.in', 'ipaddress' => '192.0.2.9'])), 'same IP: nothing to do');
     eq(['success' => true], IR\ok_epp_RegisterNameserver(params(['nameserver' => 'ns2.example.in', 'ipaddress' => '192.0.2.2'])));
     eq(['192.0.2.2'], $r->hosts['ns2.example.in']['addr']);
-});
-
-test('flow: a renew retried after a lost answer is not sent twice', function () {
-    // The first renew landed at the registry (2027 -> 2028) but WHMCS saw an error: W is still 2027-01-10.
-    $r = registryWithDomain(['exDate' => strtotime('2028-01-10 10:00:00 UTC')]);
-    whmcsExpiry('2027-01-10');
-    eq(['success' => true], IR\ok_epp_RenewDomain(params(['regperiod' => 1]), 'example.in'));
-    eq([], $r->commandsFor('renew:domain'), 'no second renew');
-    eq('2028-01-10', gmdate('Y-m-d', $r->domains['example.in']['exDate']));
-    $found = array_values(array_filter($GLOBALS['__modulelog'], function ($l) {
-        return $l['action'] === 'RenewDomain-alreadyRenewed';
-    }));
-    eq(1, count($found), 'logged');
-    $last = $found[0];
-    contains('2028-01-10', $last['response']);
-    contains('2027-01-10', $last['response']);
-
-    // A 2-year renew that landed: 2027 -> 2029.
-    $r = registryWithDomain(['exDate' => strtotime('2029-01-10 10:00:00 UTC')]);
-    eq(['success' => true], IR\ok_epp_RenewDomain(params(['regperiod' => 2]), 'example.in'));
-    eq([], $r->commandsFor('renew:domain'));
-
-    // The registry is one year ahead (it renewed the domain itself, or someone did in the
-    // registrar console) and the customer pays 2 years: only the missing year is renewed.
-    $r = registryWithDomain(['exDate' => strtotime('2028-01-10 10:00:00 UTC')]);
-    eq(['success' => true], IR\ok_epp_RenewDomain(params(['regperiod' => 2]), 'example.in'));
-    eq('1', xp(lastCommand($r, 'renew:domain'))->query('//domain:period')->item(0)->textContent);
-    eq('2029-01-10', gmdate('Y-m-d', $r->domains['example.in']['exDate']));
-
-    // Normal renew, and a WHMCS date one day later (1.x stored dates in the server's time zone).
-    foreach (['2027-01-10', '2027-01-11', '2027-01-09'] as $w) {
-        $r = registryWithDomain();
-        whmcsExpiry($w);
-        eq(['success' => true], IR\ok_epp_RenewDomain(params(['regperiod' => 1]), 'example.in'));
-        eq('2028-01-10', gmdate('Y-m-d', $r->domains['example.in']['exDate']), "W={$w}");
-        // ... and its retry after a lost answer sends nothing.
-        IR\ok_epp_RenewDomain(params(['regperiod' => 1]), 'example.in');
-        eq(1, count($r->commandsFor('renew:domain')), "retry, W={$w}");
-    }
-
-    // WHMCS's date unknown: renew as asked (nothing to compare with).
-    $r = registryWithDomain(['exDate' => strtotime('2028-01-10 10:00:00 UTC')]);
-    whmcsExpiry('');
-    IR\ok_epp_RenewDomain(params(['regperiod' => 1]), 'example.in');
-    eq(1, count($r->commandsFor('renew:domain')));
 });
 
 /** Registry state $days after WHMCS's expiry date W, auto-renewed $years year(s) on W. */

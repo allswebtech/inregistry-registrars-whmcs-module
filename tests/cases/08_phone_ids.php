@@ -117,17 +117,18 @@ test('dates: paid-through date', function () {
     eq('', IR\ok_epp_expiryDate('0000-00-00'));
 });
 
-test('auto-renew: accepted once WHMCS expiry >= E - 183 days, only in autoRenewPeriod', function () {
-    $ar = ['autoRenewPeriod'];
+test('auto-renew: the auto-renewed year is unpaid until WHMCS has the same date (one day either way), only in autoRenewPeriod', function () {
     $e = '2027-11-01T10:00:00.0Z';
+    $ar = ['autoRenewPeriod'];
     eq(false, IR\ok_epp_autoRenewUnpaid($e, [], ''), 'no grace status: unchanged');
     eq(false, IR\ok_epp_autoRenewUnpaid($e, ['redemptionPeriod'], ''));
     eq(true, IR\ok_epp_autoRenewUnpaid($e, $ar, ''), 'W unknown');
     eq(true, IR\ok_epp_autoRenewUnpaid($e, $ar, '0000-00-00'), 'W zero date');
     eq(true, IR\ok_epp_autoRenewUnpaid($e, $ar, 'garbage'), 'W unparsable');
     eq(true, IR\ok_epp_autoRenewUnpaid($e, $ar, '2026-11-01'), 'W = E - 1y: unpaid');
-    eq(true, IR\ok_epp_autoRenewUnpaid($e, $ar, '2027-04-30'), 'W = E - 185d');
-    eq(false, IR\ok_epp_autoRenewUnpaid($e, $ar, '2027-05-02'), 'W = E - 183d');
+    eq(true, IR\ok_epp_autoRenewUnpaid($e, $ar, '2027-05-02'), 'W = E - 183d: unpaid (no slack)');
+    eq(true, IR\ok_epp_autoRenewUnpaid($e, $ar, '2027-10-30'), 'W = E - 2d');
+    eq(false, IR\ok_epp_autoRenewUnpaid($e, $ar, '2027-10-31'), 'W = E - 1d: same date (time zones)');
     eq(false, IR\ok_epp_autoRenewUnpaid($e, $ar, '2027-11-01'), 'W = E');
     eq(false, IR\ok_epp_autoRenewUnpaid($e, $ar, '2028-11-01 00:00:00'), 'W > E');
     eq(true, IR\ok_epp_autoRenewUnpaid('', $ar, '2027-11-01'), 'E unknown');
