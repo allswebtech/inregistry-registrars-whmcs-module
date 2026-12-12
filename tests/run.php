@@ -56,6 +56,9 @@ function test($name, callable $fn)
     if (class_exists('\AllsWeb\InRegistry\WebRoots')) {
         \AllsWeb\InRegistry\WebRoots::$roots = ['/nonexistent-web-root'];
     }
+    if (class_exists('\AllsWeb\InRegistry\Area')) {
+        \AllsWeb\InRegistry\Area::$admin = null;
+    }
     $_REQUEST = [];
     try {
         $fn();

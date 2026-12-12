@@ -134,3 +134,50 @@ test('errors: auth codes never reach an error message, however the registry echo
     }, \AllsWeb\InRegistry\EppException::class, 'Invalid authorization information');
     notContains('Secret-Code-77', $e->getMessage());
 });
+
+test('errors: in the client area a failed connection shows a generic line; details go to the Module Log', function () {
+    // A real connection failure (127.0.0.1:9 is closed) with a certificate problem in the details.
+    \AllsWeb\InRegistry\ClientFactory::$factory = function () {
+        return new \AllsWeb\InRegistry\EppClient([
+            'host' => '127.0.0.1', 'port' => 9, 'identityprefix' => 'T', 'connect_timeout' => 5, 'timeout' => 5,
+            'local_cert' => Certs::path('cert'), 'local_pk' => Certs::path('key2'), 'passphrase' => '',
+            'cafile' => Certs::path('ca'), 'cafile_default' => '',
+        ]);
+    };
+    \AllsWeb\InRegistry\Area::$admin = false;
+    foreach (['GetNameservers', 'GetRegistrarLock', 'GetContactDetails', 'GetEPPCode', 'SaveNameservers'] as $fn) {
+        $GLOBALS['__modulelog'] = [];
+        $res = call_user_func('inregistry_' . $fn, params());
+        eq('The domain registry cannot be reached right now. Please try again later.', $res['error'] ?? null, $fn);
+        $logged = implode("\n", array_column($GLOBALS['__modulelog'], 'response'));
+        contains('Could not connect to tls://127.0.0.1:9', $logged, $fn . ': details in the Module Log');
+        contains('Private Key does not belong', $logged, $fn);
+    }
+    $e = throws(function () {
+        inregistry_GetDomainInformation(params());
+    }, \Exception::class);
+    eq('The domain registry cannot be reached right now. Please try again later.', $e->getMessage());
+
+    // PHP errors as well.
+    \AllsWeb\InRegistry\ClientFactory::$factory = function () {
+        throw new \TypeError('boom in /var/www/whmcs/modules/x.php');
+    };
+    $res = inregistry_GetNameservers(params());
+    notContains('/var/www', $res['error']);
+    contains('try again later', $res['error']);
+
+    // Registry answers (an EPP result) stay as they are: they tell the client what to change.
+    $r = fake();
+    $r->failures['info:domain'] = ['code' => 2303, 'msg' => 'Object does not exist'];
+    eq(['error' => 'Object does not exist (EPP 2303)'], inregistry_GetNameservers(params()));
+
+    // Admin area and cron: the full text.
+    \AllsWeb\InRegistry\Area::$admin = true;
+    \AllsWeb\InRegistry\ClientFactory::$factory = function () {
+        return new \AllsWeb\InRegistry\EppClient([
+            'host' => '127.0.0.1', 'port' => 9, 'identityprefix' => 'T', 'connect_timeout' => 5, 'timeout' => 5,
+            'local_cert' => '', 'local_pk' => '', 'passphrase' => '', 'cafile' => Certs::path('ca'), 'cafile_default' => '',
+        ]);
+    };
+    contains('Could not connect to tls://127.0.0.1:9', inregistry_GetNameservers(params())['error']);
+});

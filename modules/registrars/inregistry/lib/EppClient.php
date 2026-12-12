@@ -11,6 +11,14 @@ class EppException extends \Exception
 }
 
 /**
+ * The connection could not be set up (TLS, certificate files, CA). Its text
+ * names local paths and certificate details: admins and the Module Log only.
+ */
+class ConnectionException extends EppException
+{
+}
+
+/**
  * A parsed EPP document. Queries use fixed prefixes bound to namespace URIs,
  * so parsing does not depend on the prefixes (or default namespace) the
  * server chose.
@@ -257,7 +265,7 @@ class EppClient
                     $clean[] = $reason;
                 }
             }
-            throw new EppException(
+            throw new ConnectionException(
                 "Could not connect to {$target}" . ($clean ? ': ' . implode('; ', $clean) : '') . " (error {$errno})"
                 . $this->connectFailureHint($ssl, $clean)
             );
@@ -328,14 +336,14 @@ class EppClient
         $default = trim((string) $this->getConfig('cafile_default', ''));
         if ($cafile === '' && $default !== '') {
             if (!is_readable($default)) {
-                throw new EppException('The registry CA file shipped with the module (lib/' . basename($default) . ') is missing or not readable: copy the complete module folder, or set Registry CA Certificate.');
+                throw new ConnectionException('The registry CA file shipped with the module (lib/' . basename($default) . ') is missing or not readable: copy the complete module folder, or set Registry CA Certificate.');
             }
             $cafile = $default;
         } elseif ($cafile !== '' && !is_readable($cafile)) {
-            throw new EppException("Registry CA Certificate {$cafile} is not readable by PHP: fix the path or the file permissions.");
+            throw new ConnectionException("Registry CA Certificate {$cafile} is not readable by PHP: fix the path or the file permissions.");
         }
         if ($cafile === '') {
-            throw new EppException('Not connecting: the registry server is not verified without a CA file. Set Registry CA Certificate to the CA file the registry gives you.');
+            throw new ConnectionException('Not connecting: the registry server is not verified without a CA file. Set Registry CA Certificate to the CA file the registry gives you.');
         }
         $ssl['verify_peer'] = true;
         $ssl['verify_peer_name'] = true;

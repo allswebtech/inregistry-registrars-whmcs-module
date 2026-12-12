@@ -649,12 +649,42 @@ final class ClientFactory
     }
 }
 
+/**
+ * Who reads a module answer: admins (admin area, cron) get the full text,
+ * everyone else (client area, API) a generic line for connection and PHP
+ * errors. Tests set $admin.
+ */
+final class Area
+{
+    /** @var bool|null */
+    public static $admin = null;
+
+    public static function isAdmin()
+    {
+        if (self::$admin !== null) {
+            return self::$admin;
+        }
+        return defined('ADMINAREA') || PHP_SAPI === 'cli';
+    }
+}
+
 function ok_epp_errorMessage($e)
 {
+    if ($e instanceof ConnectionException) {
+        return Area::isAdmin() ? $e->getMessage() : 'The domain registry cannot be reached right now. Please try again later.';
+    }
     if ($e instanceof EppException) {
         return $e->getMessage();
     }
-    return 'Module error: ' . $e->getMessage();
+    return Area::isAdmin() ? 'Module error: ' . $e->getMessage() : 'The domain registry module failed. Please try again later.';
+}
+
+/** Connection failures have no EPP exchange to log: write their full text to the Module Log. */
+function ok_epp_logConnectFailure($e)
+{
+    if ($e instanceof ConnectionException) {
+        ok_epp_modulelog('connect', $e->getMessage(), 'connect-error');
+    }
 }
 
 /** Logged-in client, or (object) ['error' => message]. */
@@ -663,6 +693,7 @@ function ok_epp_startEppClient(array $config)
     try {
         return ClientFactory::create($config);
     } catch (\Throwable $e) {
+        ok_epp_logConnectFailure($e);
         return (object) ['error' => ok_epp_errorMessage($e)];
     }
 }
@@ -676,6 +707,7 @@ function ok_epp_withClient(array $config, callable $fn)
     try {
         $con = ClientFactory::create($config);
     } catch (\Throwable $e) {
+        ok_epp_logConnectFailure($e);
         return ['error' => ok_epp_errorMessage($e)];
     }
 
