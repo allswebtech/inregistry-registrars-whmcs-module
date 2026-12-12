@@ -174,7 +174,7 @@ test('renew: a definite refusal fails the row; a later renewal never sends its y
     renew(1);
     $r->domains['example.in']['exDate'] = strtotime('2030-01-10 10:00:00 UTC');
     $res = renew(1);
-    contains('Parameter value policy error', $res['error']);
+    contains('Parameter value range error (EPP 2004)', $res['error']);
     contains('closed', $res['error']);
     $rows = moduleRows('renew');
     eq('closed', end($rows)['state']);
@@ -422,4 +422,47 @@ test('sync: the breaker trips once even when two requests race for the last slot
     $since = gmdate('Y-m-d H:i:s', time() - 86400);
     eq(0, \WHMCS\Database\Capsule::table('mod_inregistry')->where('lock_key', 'away-1')->where('created_at', '<', $since)->update(['domain' => 'd2.in']));
     eq(3, count(moduleRows('away')), 'slot rows are created once');
+});
+
+test('ot&e: Sync and TransferSync read domain:info without an auth code, so a returned code proves sponsorship', function () {
+    // Another registrar's domain: info without an auth code answers 1000 with its clID and no code.
+    $r = registryWithDomain(['clID' => 'OTHERREG', 'authInfo' => 'Their-Code-1']);
+    eq(['transferredAway' => true], sync());
+    foreach ($r->commandsFor('info:domain') as $c) {
+        eq(0, xp($c['xml'])->query('//domain:authInfo')->length, 'Sync sent no auth code');
+    }
+    // A wrong code would be 2202, the right one returns the code even to a non-sponsor.
+    $c = client($r);
+    throws(function () use ($c) {
+        $c->domainInfo('example.in', 'wrong-code-x');
+    }, \AllsWeb\InRegistry\EppException::class, '(EPP 2202)');
+    eq('Their-Code-1', $c->domainInfo('example.in', 'Their-Code-1')['domain']['authInfo']);
+    $c->logout();
+
+    // TransferSync's fallback info carries no auth code either (the transfer query failed).
+    $r = registryWithDomain(['clID' => 'OTHERREG']);
+    $r->failures['transfer:domain'] = ['code' => 2301, 'msg' => 'Object not pending transfer'];
+    IR\ok_epp_TransferDomainSync(params(['transfersecret' => 'Their-Code-1']), 'example.in');
+    foreach ($r->commandsFor('info:domain') as $c) {
+        eq(0, xp($c['xml'])->query('//domain:authInfo')->length, 'TransferSync sent no auth code');
+    }
+});
+
+test('ot&e: dates with milliseconds, and a new domain without nameservers (ok, inactive, addPeriod)', function () {
+    FakeRegistry::$millis = '.269';
+    $r = registryWithDomain(['exDate' => strtotime('2027-12-12 07:40:04 UTC'), 'ns' => [], 'status' => ['ok', 'inactive'], 'rgp' => ['addPeriod']]);
+    whmcsExpiry('2027-12-12');
+    contains('2027-12-12T07:40:04.269Z', implode("\n", array_column($GLOBALS['__modulelog'], 'response')) . IR\ok_epp_GetDomainInformation(params(), 'example.in')['exDate']);
+    eq(['active' => true, 'expirydate' => '2027-12-12'], sync());
+    $d = inregistry_GetDomainInformation(params());
+    eq('InActive', $d->values['RegistrationStatus']);
+    eq('2027-12-12', $d->values['ExpiryDate']->toDateString());
+    eq(['success' => true], renew(1));
+    eq('2027-12-12', xp(lastCommand($r, 'renew:domain'))->query('//domain:curExpDate')->item(0)->textContent);
+    eq('2028-12-12', registryExpiry($r));
+    // Just before midnight UTC stays on its UTC date.
+    $r->domains['example.in']['exDate'] = strtotime('2028-12-12 23:59:59 UTC');
+    FakeRegistry::$millis = '.999';
+    whmcsExpiry('2028-12-12');
+    eq('2028-12-12', sync()['expirydate']);
 });

@@ -53,6 +53,7 @@ function test($name, callable $fn)
     \WHMCS\Database\Capsule::$tables = [];
     \WHMCS\Database\Capsule::$schemas = [];
     \WHMCS\Database\Capsule::$failCreate = null;
+    FakeRegistry::$millis = '.0';
     ClientFactory::$factory = null;
     \AllsWeb\InRegistry\WhmcsExpiry::$resolver = null;
     if (class_exists('\AllsWeb\InRegistry\WebRoots')) {

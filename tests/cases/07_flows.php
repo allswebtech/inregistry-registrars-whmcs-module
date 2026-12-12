@@ -545,7 +545,11 @@ test('flow: Sync reports transferredAway when another registrar sponsors the dom
 
     // Another clID, but the registry returns the auth code, which only the sponsor gets:
     // the IDs are written differently, the domain is ours. Synced normally, warning logged.
-    registryWithDomain(['clID' => 'REGISTRAR1-EPP', 'authInfoToAll' => true, 'exDate' => strtotime('2099-03-05 10:00:00 UTC')]);
+    $r = new FakeRegistry();
+    $r->clID = 'REGISTRAR1-EPP'; // the registry writes our ID so; the Client ID setting says REGISTRAR1
+    $r->addContact('CON1');
+    $r->addDomain('example.in', ['exDate' => strtotime('2099-03-05 10:00:00 UTC')]);
+    fake($r);
     $GLOBALS['__modulelog'] = [];
     eq(['active' => true, 'expirydate' => '2099-03-05'], IR\ok_epp_SyncDomain(params(), 'example.in'));
     contains('REGISTRAR1-EPP', implode("\n", array_column($GLOBALS['__modulelog'], 'response')));

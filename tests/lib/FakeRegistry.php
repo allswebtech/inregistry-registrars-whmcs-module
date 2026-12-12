@@ -50,6 +50,10 @@ class FakeRegistry
     public $foreignInfo = 'limited';
     /** true: renew ignores curExpDate (a registry that does not apply RFC 5731 3.2.3) */
     public $ignoreCurExpDate = false;
+    /** answer to a renew with a stale curExpDate: [code, msg, reason]; OT&E measured 2004 without a reason (Dec 2026) */
+    public $staleCurExpDate = [2004, 'Parameter value range error', ''];
+    /** fraction of a second in dates; OT&E sends milliseconds (2027-12-12T07:40:04.269Z) */
+    public static $millis = '.0';
     /** command keys deliberately NOT validated against the XSDs (each use says why) */
     public $schemaExempt = [];
 
@@ -151,7 +155,7 @@ class FakeRegistry
 
     private static function date($ts)
     {
-        return gmdate('Y-m-d\TH:i:s', $ts) . '.0Z';
+        return gmdate('Y-m-d\TH:i:s', $ts) . self::$millis . 'Z';
     }
 
     // ------------------------------------------------------------------
@@ -366,6 +370,11 @@ class FakeRegistry
         if ($foreign && $this->foreignInfo === '2201') {
             return $this->error(2201, 'Authorization error', 'not authorized to access domain object');
         }
+        // OT&E (Dec 2026): a non-sponsor gets the auth code back only when it sent the right one; a wrong one is 2202.
+        $sentAuth = $xp->query('domain:authInfo/domain:pw', $obj)->length ? $this->t($xp, 'domain:authInfo/domain:pw', $obj) : null;
+        if ($foreign && $sentAuth !== null && $sentAuth !== $d['authInfo']) {
+            return $this->error(2202, 'Invalid authorization information');
+        }
         $x = '<domain:infData xmlns:domain="' . self::NS['domain'] . '">'
             . '<domain:name>' . self::esc($d['name']) . '</domain:name><domain:roid>D' . abs(crc32($name)) . '-IN</domain:roid>';
         foreach ($d['status'] as $s) {
@@ -392,7 +401,7 @@ class FakeRegistry
         $x .= '<domain:clID>' . self::esc($d['clID']) . '</domain:clID><domain:crID>' . self::esc($d['clID']) . '</domain:crID>'
             . '<domain:crDate>' . self::date($d['crDate']) . '</domain:crDate>'
             . '<domain:exDate>' . self::date($d['exDate']) . '</domain:exDate>';
-        if ($d['authInfo'] !== '' && (!$foreign || !empty($d['authInfoToAll']))) {
+        if ($d['authInfo'] !== '' && (!$foreign || $sentAuth !== null)) {
             $x .= '<domain:authInfo><domain:pw>' . self::esc($d['authInfo']) . '</domain:pw></domain:authInfo>';
         }
         $x .= '</domain:infData>';
@@ -486,7 +495,7 @@ class FakeRegistry
         }
         $d = $this->domains[$name];
         if (!$this->ignoreCurExpDate && $this->t($xp, 'domain:curExpDate', $obj) !== gmdate('Y-m-d', $d['exDate'])) {
-            return $this->error(2306, 'Parameter value policy error', 'curExpDate mismatch');
+            return $this->error($this->staleCurExpDate[0], $this->staleCurExpDate[1], $this->staleCurExpDate[2]);
         }
         $period = (int) $this->t($xp, 'domain:period', $obj);
         $d['exDate'] = strtotime("+{$period} years", $d['exDate']);
