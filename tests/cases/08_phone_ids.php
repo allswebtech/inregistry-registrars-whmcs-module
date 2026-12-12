@@ -132,3 +132,34 @@ test('auto-renew: accepted once WHMCS expiry >= E - 183 days, only in autoRenewP
     eq(false, IR\ok_epp_autoRenewUnpaid($e, $ar, '2028-11-01 00:00:00'), 'W > E');
     eq(true, IR\ok_epp_autoRenewUnpaid('', $ar, '2027-11-01'), 'E unknown');
 });
+
+test('contact: non-ASCII contact data is refused before anything is sent, naming the field', function () {
+    $r = new FakeRegistry();
+    $c = client($r);
+    $base = ['firstname' => 'Asha', 'lastname' => 'Rao', 'address1' => '12 MG Road', 'city' => 'Pune', 'country' => 'IN', 'email' => 'e@x.in', 'fullphonenumber' => '+91.9876543210'];
+    $list = [
+        [['firstname' => 'José'], 'name', 'é'],
+        [['lastname' => 'राव'], 'name', 'र'],
+        [['companyname' => 'Ñandú Ltd'], 'organisation', 'Ñ'],
+        [['address1' => 'Straße 1'], 'address', 'ß'],
+        [['city' => 'Zürich'], 'city', 'ü'],
+        [['state' => 'Île'], 'state', 'Î'],
+        [['postcode' => '５６０００１'], 'postcode', '５'],
+    ];
+    foreach ($list as $case) {
+        foreach (['contactCreate', 'contactUpdate'] as $method) {
+            $e = throws(function () use ($c, $method, $base, $case) {
+                $c->$method('ABCD_N1', array_merge($base, $case[0]));
+            }, \AllsWeb\InRegistry\EppException::class, 'only English letters, digits and ASCII punctuation');
+            contains($case[1] . ' (' . $case[2], $e->getMessage(), $method);
+        }
+    }
+    eq(['login'], $r->keys(), 'nothing was sent to the registry');
+
+    // Through WHMCS: the registration stops before a contact or the domain is created.
+    $r = fake();
+    $res = inregistry_RegisterDomain(params(['firstname' => 'José']));
+    contains('only English letters', $res['error']);
+    eq([], $r->commandsFor('create:contact'));
+    eq([], $r->commandsFor('create:domain'));
+});

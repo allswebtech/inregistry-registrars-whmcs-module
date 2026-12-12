@@ -552,11 +552,28 @@ class FakeRegistry
         ];
     }
 
+    /**
+     * EPP Technical Operations Guide, message #10007 (EPP 2005): the "int"
+     * postal info must be printable ASCII only. Returns an error response or null.
+     */
+    private function nonAsciiIntPostal($xp, $node)
+    {
+        foreach ($xp->query('contact:postalInfo[@type="int"]', $node) as $p) {
+            if (preg_match('/[^\x20-\x7E]/', $p->textContent)) {
+                return $this->error(2005, 'Parameter value syntax error', 'postalInfo (int): string contains non-ASCII characters');
+            }
+        }
+        return null;
+    }
+
     private function onCreateContact($xp, $cmd, $obj)
     {
         $id = $this->t($xp, 'contact:id', $obj);
         if (isset($this->contacts[$id])) {
             return $this->error(2302, 'Object exists');
+        }
+        if ($error = $this->nonAsciiIntPostal($xp, $obj)) {
+            return $error;
         }
         $this->addContact($id, $this->contactFrom($xp, $obj));
         return $this->respond(1000, 'Command completed successfully', '<contact:creData xmlns:contact="' . self::NS['contact'] . '">'
@@ -570,10 +587,17 @@ class FakeRegistry
             return $this->error(2303, 'Object does not exist');
         }
         $chg = $xp->query('contact:chg', $obj)->item(0);
+        if ($error = $this->nonAsciiIntPostal($xp, $chg)) {
+            return $error;
+        }
         $new = $this->contactFrom($xp, $chg);
         $c = $this->contacts[$id];
-        if ($new['postal']) {
-            $c['postal'] = $new['postal'];
+        // RFC 5733: a changed postal info replaces the stored one of the same type only.
+        foreach ($new['postal'] as $p) {
+            $c['postal'] = array_values(array_filter($c['postal'], function ($old) use ($p) {
+                return $old['type'] !== $p['type'];
+            }));
+            $c['postal'][] = $p;
         }
         foreach (['voice', 'fax', 'email'] as $k) {
             if ($xp->query('contact:' . $k, $chg)->length) {

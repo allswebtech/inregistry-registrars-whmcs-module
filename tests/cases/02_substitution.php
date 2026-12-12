@@ -60,14 +60,14 @@ test('escape: only the WHMCS encoding is undone, other entities stay literal tex
     $r = new FakeRegistry();
     $c = client($r);
     $c->contactCreate('ABCD_E1', [
-        'firstname' => 'Café &copy; caf&eacute;', 'companyname' => 'AT&amp;T', 'address1' => 'AT&T', 'city' => 'C',
+        'firstname' => 'Cafe &copy; caf&eacute;', 'companyname' => 'AT&amp;T', 'address1' => 'AT&T', 'city' => 'C',
         'country' => 'IN', 'email' => 'e@x.in', 'fullphonenumber' => '+91.9876543210',
     ]);
     $xml = lastCommand($r, 'create:contact');
-    contains('<contact:name>Café &amp;copy; caf&amp;eacute;</contact:name>', $xml);
+    contains('<contact:name>Cafe &amp;copy; caf&amp;eacute;</contact:name>', $xml);
     contains('<contact:org>AT&amp;T</contact:org>', $xml);
     contains('<contact:street>AT&amp;T</contact:street>', $xml);
-    eq('Café &copy; caf&eacute;', $r->contacts['ABCD_E1']['postal'][0]['name']);
+    eq('Cafe &copy; caf&eacute;', $r->contacts['ABCD_E1']['postal'][0]['name']);
     $c->logout();
 
     // Canonical compare uses the same narrow decode.

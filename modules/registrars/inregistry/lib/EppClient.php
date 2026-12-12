@@ -1393,6 +1393,19 @@ class EppClient
 
         $type = $get('postalInfo_type') !== '' ? $get('postalInfo_type') : $get('type');
         $values['type'] = in_array($type, ['int', 'loc'], true) ? $type : 'int';
+
+        // The "int" postal info must be printable ASCII; the registry answers
+        // anything else with a bare 2005 (EPP Technical Operations Guide #10007).
+        if ($values['type'] === 'int') {
+            $fields = ['name' => 'name', 'org' => 'organisation', 'street1' => 'address', 'street2' => 'address', 'street3' => 'address',
+                'city' => 'city', 'sp' => 'state', 'pc' => 'postcode'];
+            foreach ($fields as $key => $label) {
+                if (preg_match('/[^\x20-\x7E]/u', $values[$key], $m)) {
+                    throw new EppException('The registry accepts only English letters, digits and ASCII punctuation in contact details:'
+                        . " change the {$label} ({$m[0]} in \"{$values[$key]}\").");
+                }
+            }
+        }
         return $values;
     }
 
