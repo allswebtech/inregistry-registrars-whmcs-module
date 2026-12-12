@@ -76,8 +76,8 @@ class TwoAccountRegistry extends FakeRegistry
             $d['status'][] = 'pendingTransfer';
             return $this->respond(1001, 'Command completed successfully; action pending', $this->trnData($name));
         }
-        if ($t === null) {
-            return $this->error(2301, 'Object not pending transfer');
+        if ($t === null || ($op === 'query' && $t['trStatus'] !== 'pending')) {
+            return $this->error(2301, 'Object not pending transfer'); // OT&E, December 2026
         }
         if (in_array($op, ['reject', 'approve', 'cancel'], true)) {
             $this->transfers[$name]['trStatus'] = ['reject' => 'clientRejected', 'approve' => 'clientApproved', 'cancel' => 'clientCancelled'][$op];

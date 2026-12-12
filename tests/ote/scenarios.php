@@ -326,12 +326,12 @@ function scenarios(Harness $h)
             }
         }, ['T2-wrong-code']);
 
-        $h->step('T4-reject', 'A rejects (raw transfer op=reject); B: inregistry_TransferSync', 'clientRejected; still A', function (Harness $h) {
+        $h->step('T4-reject', 'A rejects (raw transfer op=reject); B: inregistry_TransferSync', 'failed (a query of an ended transfer answers 2301 on OT&E); still A', function (Harness $h) {
             $h->withRaw('A', function ($con) use ($h) {
                 $con->domainTransfer($h->domains['D2']['name'], 'reject');
             });
             $res = module($h, 'B', 'TransferSync', $h->params('B', 'D2'));
-            $h->check($res === ['completed' => false, 'failed' => true, 'reason' => 'clientRejected'], 'TransferSync: ' . json_encode($res));
+            $h->check(!empty($res['failed']) && !isset($res['error']), 'TransferSync: failed, ' . json_encode($res));
             $h->check(strcasecmp($h->mustInfo('A', 'D2')['clID'], $h->cfg['accounts']['A']['clid']) === 0, 'still A');
         }, ['T3-request']);
 
