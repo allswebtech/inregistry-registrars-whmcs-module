@@ -650,7 +650,15 @@ class EppClient
             'extension' => $extension,
         ]);
 
-        $this->request($xml, 'login');
+        try {
+            $this->request($xml, 'login');
+        } catch (EppException $e) {
+            if (!$loginSec && ($pwLong || $newLong)) {
+                throw new EppException($e->getMessage() . ' The password is longer than 16 characters, and the registry does not offer'
+                    . ' the Login Security extension (RFC 8807) that longer passwords need: use a password of 6 to 16 characters.', $e->getCode(), $e);
+            }
+            throw $e;
+        }
         $this->isLogined = true;
         $this->loginExtensions = $extensions;
         return true;
