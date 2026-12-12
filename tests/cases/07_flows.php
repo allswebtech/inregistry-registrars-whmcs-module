@@ -366,8 +366,33 @@ test('flow: TransferSync when the registry no longer knows the transfer', functi
     eq(true, $res['completed']);
     eq('2027-01-10', $res['expirydate']);
 
+    // Not ours and no transfer pending (rejected or cancelled by the current registrar): failed, not an error for ever.
     $r = registryWithDomain(['clID' => 'OTHERREG']);
-    contains('Object not pending transfer', IR\ok_epp_TransferDomainSync(params(), 'example.in')['error']);
+    eq(['failed' => true, 'reason' => 'The transfer is no longer pending at the registry (rejected or cancelled by the current registrar).'],
+        IR\ok_epp_TransferDomainSync(params(), 'example.in'));
+    foreach ($r->commandsFor('info:domain') as $c) {
+        eq(0, xp($c['xml'])->query('//domain:authInfo')->length, 'info sent without an auth code');
+    }
+});
+
+test('flow: TransferSync after a rejection on a registry that answers 2301 to the query (OT&E)', function () {
+    $r = registryWithDomain(['clID' => 'OTHERREG']);
+    $r->endedTransferQuery = '2301';
+    $r->transfers['example.in'] = ['trStatus' => 'pending', 'exDate' => 0];
+    eq(['completed' => false], IR\ok_epp_TransferDomainSync(params(), 'example.in'));
+    $r->transfers['example.in']['trStatus'] = 'clientRejected';
+    eq(['failed' => true, 'reason' => 'The transfer is no longer pending at the registry (rejected or cancelled by the current registrar).'],
+        IR\ok_epp_TransferDomainSync(params(), 'example.in'));
+    // Approved and forgotten: ours now, completed with the expiry date.
+    $r->domains['example.in']['clID'] = 'REGISTRAR1';
+    $r->transfers['example.in']['trStatus'] = 'clientApproved';
+    $res = IR\ok_epp_TransferDomainSync(params(), 'example.in');
+    eq(true, $res['completed']);
+    eq('2027-01-10', $res['expirydate']);
+    // Other errors stay errors.
+    $r->domains['example.in']['clID'] = 'OTHERREG';
+    $r->failures['transfer:domain'] = ['code' => 2400, 'msg' => 'Command failed'];
+    contains('(EPP 2400)', IR\ok_epp_TransferDomainSync(params(), 'example.in')['error']);
 });
 
 test('flow: a logout that throws does not change the result', function () {

@@ -48,6 +48,8 @@ class FakeRegistry
      * 3.1.2: no authInfo) or '2201' (EPP Technical Operations Guide #20007).
      */
     public $foreignInfo = 'limited';
+    /** query of a transfer that ended: 'status' (trnData with the final trStatus) or '2301' (OT&E, December 2026) */
+    public $endedTransferQuery = 'status';
     /** true: renew ignores curExpDate (a registry that does not apply RFC 5731 3.2.3) */
     public $ignoreCurExpDate = false;
     /** answer to a renew with a stale curExpDate: [code, msg, reason]; OT&E measured 2004 without a reason (Dec 2026) */
@@ -541,6 +543,9 @@ class FakeRegistry
             return $this->respond(1001, 'Command completed successfully; action pending', $this->trnData($name));
         }
         if (!isset($this->transfers[$name])) {
+            return $this->error(2301, 'Object not pending transfer');
+        }
+        if ($op === 'query' && $this->endedTransferQuery === '2301' && $this->transfers[$name]['trStatus'] !== 'pending') {
             return $this->error(2301, 'Object not pending transfer');
         }
         if ($op === 'cancel') {
