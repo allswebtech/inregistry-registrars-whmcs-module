@@ -14,6 +14,9 @@ It speaks plain IETF-standard EPP (RFC 5730 – 5734, RFC 3915, RFC 5910, RFC 88
 registry platform that NIXI has used since 28 May 2025 (`epp.nixiregistry.in`, operated
 by Tucows Registry Services).
 
+**Also known as:** NIXI EPP · .IN Registry / inregistry EPP · Tucows Registry / TRS
+(`tucowsregistry`) EPP for `.in`.
+
 > **Unofficial module.** This project is made by [AllsWeb](https://www.allsweb.com) and
 > is not affiliated with, or endorsed by, NIXI, the .IN Registry, Tucows or WHMCS. You
 > need your own .IN registrar accreditation and EPP credentials to use it.
@@ -29,6 +32,7 @@ by Tucows Registry Services).
 - [Troubleshooting](#troubleshooting)
 - [Upgrading from 1.x](#upgrading-from-1x)
 - [FAQ](#faq)
+- [Related](#related)
 - [Development and tests](#development-and-tests)
 - [Security](#security)
 - [License](#license)
@@ -170,33 +174,72 @@ when those 45 days end, or earlier if you send a renew or a transfer. Deleting t
 inside the 45 days costs nothing.
 
 So the registry's expiry date says nothing about what your customer paid. The module
-compares it with the expiry date stored in WHMCS (*W*) and never moves a domain past
-what WHMCS has billed:
-
-- **Renewals** send only the years the registry does not have yet. A registry date one
-  year past *W* means that year is already there (an auto-renewal, a renewal in the
-  registrar console, or a renew whose answer was lost): a 1-year renewal sends no renew
-  command, a 2-year renewal renews one year. The Module Log says why.
-- **Sync** reports the dates in the table below.
+compares it with the expiry date stored in WHMCS (*W*), one day either way (1.x stored
+dates in the server's time zone), and never moves a domain past what WHMCS has billed.
 
 WHMCS does not delete unpaid domains at the registry. **Delete domains your customer did
 not renew within the 45 days**, otherwise the registry charges you for the year.
 
+### Renewals
+
+Every renewal is recorded in the module's table `mod_inregistry` before the renew
+command is sent: the registry expiry date it starts from (`curExpDate`), the years and
+the target date.
+
+- **A retry is safe.** When the registry's answer is lost (time-out, dropped connection),
+  the record stays *pending*. The next attempt for the domain sends the same command
+  again with the same `curExpDate`. The registry carries it out only if the first attempt
+  did not; if the first one did, the registry refuses it, the module sees the target date
+  at the registry, settles the record and answers success. This holds whatever the sync
+  did in between.
+- **Years the registry already has are not renewed again.** When the registry date is
+  exactly one or more years past *W* (its own auto-renewal, a renewal in the registrar
+  console), those years are the ones being paid: a 1-year renewal sends no command, a
+  2-year renewal renews one year. A gap that is not whole years is no renewed year.
+- With *W* unknown, a domain in the auto-renew grace period counts the auto-renewed year
+  as the first renewed year.
+
+The Module Log says why for each of these.
+
 ### Domain sync
 
-What the sync cron (and the domain page) reports to WHMCS:
+What the sync cron (and the domain page) reports to WHMCS, with the registry date *R*
+(UTC) and *W*, dates compared one day either way:
 
 | Registry answer | Reported to WHMCS |
 |---|---|
-| `domain:info` refused with 2201 (authorization error), or another registrar named as sponsor (`clID`) and no auth code returned | `transferredAway`: WHMCS marks the domain *Transferred Away* and stops invoicing it |
-| *W* has passed and the registry date is at least a year later (the registry renewed the domain, the customer has not paid) | *W*, expired. The Module Log names the registry date |
-| In the auto-renew grace period and *W* unknown or older than the registry date minus 183 days | registry date minus one year (the paid-through date) |
-| Anything else | the registry date, as a UTC date |
-| Any other error (timeouts, 2303, 2400, a refused login, …) | an error; nothing changes in WHMCS |
+| `domain:info` names another registrar as sponsor (`clID`, letter case and spaces ignored) and returns no auth code | `transferredAway`: WHMCS marks the domain *Transferred Away* and stops invoicing it |
+| `domain:info` refused with 2201 *not authorized to access domain object*, and `domain:check` says the name exists | `transferredAway` |
+| Any other 2201, and any other error (time-outs, 2303, 2400, a refused login, …) | an error; nothing changes in WHMCS |
+| *R* = *W* | *R* |
+| *R* < *W* | *R*. The Module Log warns that WHMCS counted more than the registry has |
+| *R* > *W* and a renewal in `mod_inregistry` has *R* as its target | *R* (this module's renew) |
+| *R* > *W*, no such renewal, *W* more than one day ahead | *R* (renewed in the registrar console). Logged |
+| *R* > *W*, no such renewal, *W* today, tomorrow or past | *W*, expired once *W* has passed. The registry renewed the domain itself and the customer has not paid. The Module Log names *R* |
+| *W* unknown | *R*, or *R* minus one year in the auto-renew grace period |
 
-Before the first sync, check that the `domain:clID` in a `domain:info` answer in the
-Module Log is your Client ID (letter case does not matter). A registry that wrote it
-differently would otherwise make the sync mark domains as transferred away.
+Expired means the reported date is before today (UTC).
+
+**A circuit breaker** stops `transferredAway` when it would mark more than 3 domains
+within 24 hours: the 4th and later get an error asking you to check the *Client ID*
+setting, because a Client ID written differently from the registry's `domain:clID` would
+make every domain look transferred. Check one `domain:info` answer in the Module Log: its
+`domain:clID` must be your Client ID.
+
+**For the first sync after an upgrade, switch on *Domain Sync Notify Only*** (WHMCS,
+Configuration → System Settings → Automation Settings, Domain Sync Settings). WHMCS then
+emails you the changes the sync would make instead of making them. Switch it off when
+they look right.
+
+### The module's table
+
+`mod_inregistry` is the only table the module adds to the WHMCS database. It is created
+on first use (the first renewal or sync), and holds the renewals sent (`kind` = `renew`)
+and the domains reported as transferred away (`kind` = `away`). The module never
+changes WHMCS's own tables except the status of a domain whose transfer you cancel with
+the *Cancel Domain Transfer* button. If the table cannot be created, a renewal sends
+nothing and reports the error. You can drop the table after a rollback to 1.x, which does
+not use it.
 
 ### Transfers
 
@@ -257,7 +300,8 @@ A working connection prints the certificate chain and then an XML `<greeting>`.
 
 Version 2 reads the settings that 1.x saved: the setting names (`local_cert`, `local_pk`,
 `passphrase`, `clid`, `pw`, `identityprefix`, `TestMode`) are unchanged, and the upgrade
-changes nothing in WHMCS's database. To go back, put the old files back.
+changes no data in WHMCS's own tables. The module adds one table, `mod_inregistry`, on
+first use. To go back, put the old files back.
 
 1. Back up the folder `modules/registrars/inregistry`.
 2. If your certificate or key is inside the WHMCS folder or the web root, move it outside
@@ -286,8 +330,10 @@ What works differently from 1.x:
 - **Unpaid renewals and transfers away.** The sync no longer reports a year the
   registry renewed but the customer did not pay, and it marks domains another registrar
   now sponsors as *Transferred Away* (see [Domain sync](#domain-sync)). Domains that 1.x
-  already moved forward stay as they are.
-- **Renewals** send only the years the registry does not have yet.
+  already moved forward stay as they are. Switch on *Domain Sync Notify Only* for the
+  first sync.
+- **Renewals** are recorded in the new table `mod_inregistry` and are safe to retry
+  (see [Renewals](#renewals)).
 - **Get EPP Code** sets and shows a new auth code when the registry does not return the
   current one.
 - **Errors** include the EPP result code, and contact data with characters outside ASCII
@@ -297,8 +343,8 @@ What works differently from 1.x:
 - **Paths.** Certificate, key and CA paths must be absolute (1.x defaulted to bare file
   names) and outside the web root. Saving the settings says how to fix either.
 
-Rollback: put the backed-up folder back. The only thing version 2 adds to WHMCS is the
-*Registry CA Certificate* setting, which 1.x ignores.
+Rollback: put the backed-up folder back. Version 2 adds the *Registry CA Certificate*
+setting and the table `mod_inregistry`; 1.x ignores both, and you may drop the table.
 
 What changed is listed in the [changelog](CHANGELOG.md).
 
@@ -311,6 +357,18 @@ account, use your reseller's WHMCS module instead.
 **Does it work with the new NIXI registry platform (nixiregistry.in)?**
 Yes, version 2 is written for it. The old `epp.registry.in` endpoints were retired at the
 platform transition on 28 May 2025.
+
+**Is this a Tucows Registry EPP module?**
+Yes: it is an EPP client for the platform Tucows Registry Services (TRS) runs for NIXI's
+`.in` registry, written for WHMCS. It speaks the EPP that the TRS EPP Technical Operations
+Guide describes and is tested against the official IETF schemas. It does not cover other
+TLDs that Tucows Registry operates.
+
+**What is the .IN Registry (inregistry) EPP?**
+It is the EPP service (`epp.nixiregistry.in`, TCP port 700) through which accredited
+registrars register and manage `.in` domains at NIXI's .IN Registry. *inregistry* is this
+module's name in WHMCS; since 28 May 2025 the service runs on the Tucows Registry
+Services platform.
 
 **Is this the official NIXI or WHMCS module?**
 No. It is an independent open-source project under the MIT license.
@@ -330,6 +388,13 @@ yet.
 **Where do I report a bug?**
 Open an issue with the WHMCS and PHP versions and the relevant Module Log entry. Remove
 passwords and auth codes before you post it.
+
+## Related
+
+- [nixi-epp-php](https://github.com/allswebtech/nixi-epp-php) (Composer
+  `allsweb/nixi-epp`): an EPP client library for the .IN Registry in PHP.
+- [nixi-epp-node](https://github.com/allswebtech/nixi-epp-node) (npm `nixi-epp`): the same
+  for Node.js.
 
 ## Development and tests
 

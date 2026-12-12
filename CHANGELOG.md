@@ -28,17 +28,23 @@ All notable changes to this project are listed here. The format follows
 ### Fixed
 
 - **A renew retried after a lost answer renewed again.** The registry ended a year ahead
-  of WHMCS and the registrar paid twice. Renewals now send only the years the registry
-  does not have yet compared with WHMCS's expiry date (none for such a retry), with the
-  reason in the Module Log.
-- **An unpaid auto-renewal showed as paid after the grace period.** The registry renews
-  .IN domains itself and bills the registrar; after the 45-day grace period the sync
-  reported the registry's new date, so WHMCS showed the domain active for a year nobody
-  paid. When WHMCS's date has passed and the registry is at least a year further, the
-  sync now keeps WHMCS's date (expired) and logs the registry date.
+  of WHMCS and the registrar paid twice. Every renewal is now recorded in the new table
+  `mod_inregistry` before it is sent; a retry sends the same command with the same
+  `curExpDate`, so the registry carries it out at most once, whatever the sync did in
+  between. Years the registry already has exactly past WHMCS's date (its own
+  auto-renewal, a renewal in the registrar console) are not renewed again.
+- **An unpaid auto-renewal showed as paid.** The registry renews .IN domains itself and
+  bills the registrar; after the 45-day grace period the sync reported the registry's new
+  date, so WHMCS showed the domain active for a year nobody paid. The sync now compares
+  the registry date with WHMCS's date (one day either way, no other slack) and the
+  module's renewal records; a later registry date that no renewal of the module explains
+  and that WHMCS has not reached yet is reported as WHMCS's date. See the README table.
 - **Domains transferred to another registrar stayed active** and kept being invoiced.
-  The sync now reports `transferredAway` when `domain:info` is refused with 2201 or names
-  another sponsor without returning the auth code. Other errors never do.
+  The sync now reports `transferredAway` when `domain:info` names another sponsor without
+  returning the auth code, or refuses with 2201 *not authorized to access domain object*
+  for a name `domain:check` reports as existing. Any other error, any other 2201
+  included, stays an error, and more than 3 domains within 24 hours stop the flagging
+  with a request to check the *Client ID* setting.
 - Certificate problems were reported only as a failed TLS handshake. Saving the settings,
   and every failed connection, now name the problem: an expired or not yet valid client
   certificate, a key that belongs to another certificate, a CA certificate placed before
@@ -56,13 +62,19 @@ All notable changes to this project are listed here. The format follows
 - Saving the settings with a relative path (1.x defaulted to `csr-signed.pem`) now says
   so; PHP resolved such a path differently in the admin area and in the cron.
 
+### Added
+
+- The table `mod_inregistry`, the only one the module adds to the WHMCS database,
+  created on first use: renewals sent and domains reported as transferred away.
+
 ### Changed
 
 - **One-time change of some expiry dates.** Dates are the registry's UTC date. 1.x
   converted them to the server's time zone: on a server set to India time, a registry
   expiry of `2027-03-04T18:30:00Z` or later in the day showed as 2027-03-05 and now shows
   as 2027-03-04. The first sync after the upgrade moves such dates back by one day.
-- README: domain sync mapping, the upgrade steps from 1.x, what behaves differently, and the rollback; the
+- README: renewals, the domain sync table, the module's table, *Domain Sync Notify Only*
+  for the first sync, the other names of the registry, related libraries, the upgrade steps from 1.x, what behaves differently, and the rollback; the
   registry's IP access lists; the certificate formats the registrar console offers.
 
 ## [2.0.0] - 2026-11-14
