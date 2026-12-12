@@ -19,6 +19,8 @@ test('tls: production verifies the registry with the bundled CA when the CA fiel
     eq(false, $ssl['allow_self_signed']);
     eq('epp.nixiregistry.in', $ssl['peer_name']);
     eq(\AllsWeb\InRegistry\BUNDLED_CA_PRODUCTION, $ssl['cafile']);
+    eq(\AllsWeb\InRegistry\TRUSTED_CAPATH, $ssl['capath'], 'php.ini capath kept out');
+    eq([], glob(\AllsWeb\InRegistry\TRUSTED_CAPATH . '/*.[0-9]'), 'the capath folder holds no CA');
     ok(is_readable($ssl['cafile']), 'bundled CA file is shipped');
 
     $pem = file_get_contents($ssl['cafile']);
@@ -145,4 +147,52 @@ test('tls: a server certificate the CA does not vouch for is refused, with what 
     contains('could not be verified with the CA shipped with the module', $client->getMessage());
     contains('set Registry CA Certificate', $client->getMessage());
     ok(isset($report['error']), 'server saw no completed handshake');
+});
+
+/**
+ * Real handshake against the rogue server, with the client in a child PHP
+ * process started with -d openssl.capath=<a folder that trusts the rogue CA>.
+ */
+function rogueTls($raw)
+{
+    $proc = proc_open(
+        [PHP_BINARY, dirname(__DIR__) . '/lib/tls-server.php', Certs::path('rogueServer'), Certs::path('ca')],
+        [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+        $pipes
+    );
+    stream_set_timeout($pipes[1], 20);
+    $port = (int) trim((string) fgets($pipes[1]));
+    if ($port <= 0) {
+        ok(false, 'rogue TLS server did not start: ' . stream_get_contents($pipes[2]));
+    }
+    $json = Certs::dir() . '/client-' . ($raw ? 'raw' : 'module') . '.json';
+    file_put_contents($json, json_encode([
+        'host' => '127.0.0.1', 'port' => $port, 'identityprefix' => 'T', 'connect_timeout' => 10, 'timeout' => 10,
+        'local_cert' => Certs::path('cert'), 'local_pk' => Certs::path('key'), 'passphrase' => '',
+        'cafile' => Certs::path('ca'), 'cafile_default' => '',
+    ]));
+    $client = proc_open(
+        array_merge([PHP_BINARY, '-d', 'openssl.capath=' . Certs::path('rogueCapath'), dirname(__DIR__) . '/lib/tls-client.php', $json], $raw ? ['raw'] : []),
+        [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+        $cpipes
+    );
+    $answer = json_decode((string) stream_get_contents($cpipes[1]), true) ?: ['ok' => null, 'error' => stream_get_contents($cpipes[2])];
+    fclose($cpipes[1]);
+    fclose($cpipes[2]);
+    proc_close($client);
+    fgets($pipes[1]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    proc_close($proc);
+    return $answer;
+}
+
+test('tls: only the configured or bundled CA is trusted, never openssl.capath from php.ini', function () {
+    // Control: a stream with only 'cafile' set accepts the rogue server through the php.ini capath.
+    $control = rogueTls(true);
+    eq(true, $control['ok'], 'precondition: php.ini capath makes PHP trust the rogue server (' . $control['error'] . ')');
+    // The module must refuse it: the login password would go to that server.
+    $module = rogueTls(false);
+    eq(false, $module['ok'], 'the module accepted a server only php.ini capath vouches for');
+    contains('could not be verified', $module['error']);
 });

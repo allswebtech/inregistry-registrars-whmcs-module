@@ -345,10 +345,15 @@ class EppClient
         if ($cafile === '') {
             throw new ConnectionException('Not connecting: the registry server is not verified without a CA file. Set Registry CA Certificate to the CA file the registry gives you.');
         }
+        // Only this CA file: an empty capath keeps php.ini's openssl.capath out.
+        if (!is_dir(TRUSTED_CAPATH)) {
+            throw new ConnectionException('The folder lib/capath of the module is missing: copy the complete module folder.');
+        }
         $ssl['verify_peer'] = true;
         $ssl['verify_peer_name'] = true;
         $ssl['allow_self_signed'] = false;
         $ssl['cafile'] = $cafile;
+        $ssl['capath'] = TRUSTED_CAPATH;
         return $ssl;
     }
 
