@@ -99,6 +99,11 @@ function inregistry_config_validate($params)
     if (!preg_match('/^[A-Za-z0-9]{0,4}$/', $value('identityprefix'))) {
         throw new \WHMCS\Exception\Module\InvalidConfiguration("Identity Prefix: at most 4 letters or digits.");
     }
+    // Local checks first: they name the actual problem, where a TLS handshake only fails.
+    $problems = \AllsWeb\InRegistry\ok_epp_certificateProblems($params);
+    if ($problems) {
+        throw new \WHMCS\Exception\Module\InvalidConfiguration(htmlspecialchars(implode(' ', $problems), ENT_QUOTES, 'UTF-8'));
+    }
 
     $con = \AllsWeb\InRegistry\ok_epp_startEppClient($params);
     if (!empty($con->error)) {

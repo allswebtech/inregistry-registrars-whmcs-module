@@ -53,6 +53,9 @@ function test($name, callable $fn)
     \WHMCS\Database\Capsule::$tables = [];
     ClientFactory::$factory = null;
     \AllsWeb\InRegistry\WhmcsExpiry::$resolver = null;
+    if (class_exists('\AllsWeb\InRegistry\WebRoots')) {
+        \AllsWeb\InRegistry\WebRoots::$roots = ['/nonexistent-web-root'];
+    }
     $_REQUEST = [];
     try {
         $fn();

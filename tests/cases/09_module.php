@@ -43,7 +43,7 @@ test('module: buildConfig', function () {
 });
 
 test('module: config_validate', function () {
-    $cert = tempnam(sys_get_temp_dir(), 'crt');
+    $cert = Certs::path('combined');
     $valid = ['clid' => 'REGISTRAR1', 'pw' => 'secret12', 'local_cert' => $cert, 'local_pk' => '', 'cafile' => '', 'identityprefix' => 'AB12'];
     $r = fake();
     inregistry_config_validate($valid);
@@ -69,7 +69,6 @@ test('module: config_validate', function () {
     throws(function () use ($valid) {
         inregistry_config_validate($valid);
     }, \WHMCS\Exception\Module\InvalidConfiguration::class, 'Authentication error (EPP 2200)');
-    unlink($cert);
 });
 
 test('module: domain name from domainObj, domainname or sld.tld', function () {

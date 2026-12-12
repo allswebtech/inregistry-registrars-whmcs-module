@@ -18,8 +18,12 @@ final class Certs
             self::$dir = sys_get_temp_dir() . '/inreg-certs-' . bin2hex(random_bytes(6));
             mkdir(self::$dir, 0700);
             register_shutdown_function(function () {
-                foreach (glob(Certs::dir() . '/*') as $file) {
-                    unlink($file);
+                $items = new \RecursiveIteratorIterator(
+                    new \RecursiveDirectoryIterator(Certs::dir(), \FilesystemIterator::SKIP_DOTS),
+                    \RecursiveIteratorIterator::CHILD_FIRST
+                );
+                foreach ($items as $item) {
+                    $item->isDir() && !$item->isLink() ? rmdir($item->getPathname()) : unlink($item->getPathname());
                 }
                 rmdir(Certs::dir());
             });

@@ -367,6 +367,220 @@ function ok_epp_paidThrough(array $params, array $info)
 }
 
 // ----------------------------------------------------------------------
+// Certificate, key and CA files (local checks; nothing is sent)
+// ----------------------------------------------------------------------
+
+/**
+ * Folders a web server may serve: WHMCS's ROOTDIR (else the WHMCS folder this
+ * module sits in) and the request's DOCUMENT_ROOT. Tests set $roots.
+ */
+final class WebRoots
+{
+    /** @var string[]|null */
+    public static $roots = null;
+
+    public static function get()
+    {
+        if (self::$roots !== null) {
+            $candidates = self::$roots;
+        } else {
+            $candidates = [defined('ROOTDIR') ? (string) ROOTDIR : dirname(__DIR__, 4)];
+            if (!empty($_SERVER['DOCUMENT_ROOT']) && is_string($_SERVER['DOCUMENT_ROOT'])) {
+                $candidates[] = $_SERVER['DOCUMENT_ROOT'];
+            }
+        }
+        $roots = [];
+        foreach ($candidates as $root) {
+            $real = @realpath((string) $root);
+            if ($real !== false && $real !== '/' && !in_array($real, $roots, true)) {
+                $roots[] = $real;
+            }
+        }
+        return $roots;
+    }
+
+    /** The web root that holds $path (as given, or after resolving links), or ''. */
+    public static function holding($path)
+    {
+        // The path as given, with its folder resolved (a link in the web root
+        // is served even when it points outside), and fully resolved.
+        $paths = [rtrim(str_replace('\\', '/', (string) $path), '/')];
+        $folder = @realpath(dirname((string) $path));
+        if ($folder !== false) {
+            $paths[] = rtrim($folder, '/') . '/' . basename((string) $path);
+        }
+        $real = @realpath((string) $path);
+        if ($real !== false) {
+            $paths[] = $real;
+        }
+        foreach (self::get() as $root) {
+            foreach ($paths as $p) {
+                if (strpos($p . '/', rtrim($root, '/') . '/') === 0) {
+                    return $root;
+                }
+            }
+        }
+        return '';
+    }
+}
+
+/** PEM blocks of a file: list of ['type' => 'CERTIFICATE', 'pem' => '-----BEGIN ...']. */
+function ok_epp_pemBlocks($contents)
+{
+    $blocks = [];
+    if (preg_match_all('/-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----/s', (string) $contents, $m, PREG_SET_ORDER)) {
+        foreach ($m as $block) {
+            $blocks[] = ['type' => $block[1], 'pem' => $block[0]];
+        }
+    }
+    return $blocks;
+}
+
+function ok_epp_pemOfType(array $blocks, $suffix)
+{
+    return array_values(array_filter($blocks, function ($b) use ($suffix) {
+        return substr($b['type'], -strlen($suffix)) === $suffix && strpos($b['type'], 'REQUEST') === false;
+    }));
+}
+
+function ok_epp_certLabel(array $info)
+{
+    $cn = isset($info['subject']['CN']) ? (is_array($info['subject']['CN']) ? implode(',', $info['subject']['CN']) : $info['subject']['CN']) : '?';
+    return 'CN=' . $cn;
+}
+
+/**
+ * Problems with the Signed Certificate, Private Key, Pass Phrase and Registry
+ * CA Certificate files, as sentences for the admin. [] when none is found.
+ * Never includes key material. $webRoot: also report files a web server may serve.
+ */
+function ok_epp_certificateProblems(array $settings, $now = null, $webRoot = true)
+{
+    $now = $now === null ? time() : (int) $now;
+    $get = function ($key) use ($settings) {
+        return isset($settings[$key]) && is_scalar($settings[$key]) ? trim((string) $settings[$key]) : '';
+    };
+    $certPath = $get('local_cert');
+    $keyPath = $get('local_pk');
+    $passphrase = isset($settings['passphrase']) && is_scalar($settings['passphrase']) ? (string) $settings['passphrase'] : '';
+    $caPath = $get('cafile');
+    $problems = [];
+
+    if ($webRoot) {
+        foreach (['Signed Certificate' => $certPath, 'Private Key' => $keyPath] as $label => $path) {
+            $root = $path !== '' ? WebRoots::holding($path) : '';
+            if ($root !== '') {
+                $problems[] = "{$label} is inside the web root ({$root}), so it may be downloadable over HTTP."
+                    . ' Move it to a folder outside the web root that only the PHP user can read (chmod 600) and update the path.';
+            }
+        }
+    }
+
+    if ($certPath !== '' && is_readable($certPath)) {
+        $blocks = ok_epp_pemBlocks(@file_get_contents($certPath));
+        $certs = [];
+        foreach (ok_epp_pemOfType($blocks, 'CERTIFICATE') as $b) {
+            $x509 = @openssl_x509_read($b['pem']);
+            if ($x509 !== false) {
+                $certs[] = ['x509' => $x509, 'info' => openssl_x509_parse($x509)];
+            }
+        }
+
+        $key = null;
+        $keyName = $keyPath !== '' ? 'the Private Key' : 'the private key in the Signed Certificate file';
+        $keySource = $keyPath !== '' ? $keyPath : $certPath;
+        if (!$certs) {
+            $types = array_column($blocks, 'type');
+            if (in_array('CERTIFICATE REQUEST', $types, true) || in_array('NEW CERTIFICATE REQUEST', $types, true)) {
+                $problems[] = 'Signed Certificate holds a certificate signing request (CSR), not the certificate: download the signed certificate from the registrar console.';
+            } else {
+                $problems[] = 'Signed Certificate holds no certificate in PEM form (-----BEGIN CERTIFICATE-----). A .cer/.der file must be converted to PEM first.';
+            }
+        } elseif ($keyPath === '' || is_readable($keyPath)) {
+            $keys = ok_epp_pemOfType(ok_epp_pemBlocks(@file_get_contents($keySource)), 'PRIVATE KEY');
+            if (!$keys) {
+                $problems[] = $keyPath !== ''
+                    ? 'Private Key holds no private key in PEM form (-----BEGIN PRIVATE KEY-----).'
+                    : 'Signed Certificate holds no private key: set Private Key to the key file.';
+            } elseif (strpos($keys[0]['type'], 'ENCRYPTED') !== false || strpos($keys[0]['pem'], 'ENCRYPTED') !== false) {
+                if ($passphrase === '') {
+                    $problems[] = ucfirst($keyName) . ' is encrypted: enter its Pass Phrase.';
+                } else {
+                    $key = @openssl_pkey_get_private($keys[0]['pem'], $passphrase);
+                    if ($key === false) {
+                        $key = null;
+                        $problems[] = "Pass Phrase does not open {$keyName}.";
+                    }
+                }
+            } else {
+                $key = @openssl_pkey_get_private($keys[0]['pem']);
+                if ($key === false) {
+                    $key = null;
+                    $problems[] = ucfirst($keyName) . ' could not be read as a PEM private key.';
+                }
+            }
+        }
+
+        if ($certs) {
+            $leaf = $certs[0];
+            if ($key !== null && !openssl_x509_check_private_key($leaf['x509'], $key)) {
+                $match = null;
+                foreach ($certs as $i => $c) {
+                    if ($i > 0 && openssl_x509_check_private_key($c['x509'], $key)) {
+                        $match = $c;
+                        break;
+                    }
+                }
+                if ($match !== null) {
+                    $problems[] = 'Signed Certificate starts with ' . ok_epp_certLabel($leaf['info']) . ': put your certificate ('
+                        . ok_epp_certLabel($match['info']) . ') first in the file, then the CA certificates.';
+                    $leaf = $match;
+                } else {
+                    $problems[] = 'Private Key does not belong to the Signed Certificate (' . ok_epp_certLabel($leaf['info'])
+                        . '): use the certificate the registry issued for this key, or the key you made the CSR with.';
+                }
+            }
+            $from = (int) ($leaf['info']['validFrom_time_t'] ?? 0);
+            $to = (int) ($leaf['info']['validTo_time_t'] ?? 0);
+            if ($to > 0 && $to < $now) {
+                $problems[] = 'Signed Certificate expired on ' . gmdate('Y-m-d H:i', $to) . ' UTC (' . ok_epp_certLabel($leaf['info'])
+                    . '): install the new certificate from the registrar console.';
+            } elseif ($from > $now) {
+                $problems[] = 'Signed Certificate is not valid before ' . gmdate('Y-m-d H:i', $from) . ' UTC (' . ok_epp_certLabel($leaf['info']) . ').';
+            }
+        }
+    }
+
+    if ($caPath !== '' && is_readable($caPath)) {
+        $valid = 0;
+        $count = 0;
+        foreach (ok_epp_pemOfType(ok_epp_pemBlocks(@file_get_contents($caPath)), 'CERTIFICATE') as $b) {
+            $x509 = @openssl_x509_read($b['pem']);
+            if ($x509 === false) {
+                continue;
+            }
+            $count++;
+            $info = openssl_x509_parse($x509);
+            if ((int) ($info['validTo_time_t'] ?? 0) >= $now && (int) ($info['validFrom_time_t'] ?? 0) <= $now) {
+                $valid++;
+            }
+        }
+        if ($count === 0) {
+            $problems[] = 'Registry CA Certificate holds no certificate in PEM form (-----BEGIN CERTIFICATE-----).';
+        } elseif ($valid === 0) {
+            $problems[] = 'Every certificate in Registry CA Certificate has expired: use the current CA file from the registrar console, or empty the setting in production to use the CA shipped with the module.';
+        }
+    }
+
+    if (function_exists('openssl_error_string')) {
+        while (openssl_error_string() !== false) {
+            // Drop the queue so a later connection error lists only its own reasons.
+        }
+    }
+    return $problems;
+}
+
+// ----------------------------------------------------------------------
 // Client lifecycle
 // ----------------------------------------------------------------------
 

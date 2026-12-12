@@ -271,6 +271,15 @@ class EppClient
     protected function connectFailureHint(array $ssl, array $reasons)
     {
         $hint = '';
+        $problems = ok_epp_certificateProblems([
+            'local_cert' => $this->getConfig('local_cert', ''),
+            'local_pk' => $this->getConfig('local_pk', ''),
+            'passphrase' => $this->getConfig('passphrase', ''),
+            'cafile' => $this->getConfig('cafile', ''),
+        ], null, false);
+        if ($problems) {
+            $hint .= ' ' . implode(' ', $problems);
+        }
         $text = implode(' ', $reasons);
         if (!empty($ssl['verify_peer']) && preg_match('/certificate verify failed|unable to get (local )?issuer|self[- ]signed certificate|hostname mismatch|did not match expected CN|peer certificate/i', $text)) {
             $source = $ssl['cafile'] === trim((string) $this->getConfig('cafile_default', ''))
