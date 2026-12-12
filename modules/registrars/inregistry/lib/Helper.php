@@ -1709,14 +1709,18 @@ function ok_epp_TransferDomainSync(array $config, $domainName)
         try {
             $transfer = $con->domainTransfer($domainName, 'query')['domain'];
         } catch (EppException $e) {
-            // Some registries forget the transfer once it completed: the
-            // domain being sponsored by us then means it did complete.
+            // The registry forgets a transfer once it ended (OT&E answers 2301 to the
+            // query). domain:info, sent without an auth code, says how it ended.
             $info = $con->domainInfo($domainName)['domain'];
-            $ours = $info['clID'] !== '' && strcasecmp($info['clID'], (string) ($config['clid'] ?? '')) === 0;
-            if (!$ours || in_array('pendingTransfer', $info['status'], true)) {
+            $ours = $info['clID'] !== '' && strcasecmp(trim($info['clID']), trim((string) ($config['clid'] ?? ''))) === 0;
+            if ($ours && !in_array('pendingTransfer', $info['status'], true)) {
+                $transfer = ['trStatus' => 'serverApproved', 'exDate' => ok_epp_paidThrough($config, $info)];
+            } elseif ($e->getCode() === 2301 && !$ours) {
+                ok_epp_modulelog($domainName, "Transfer query answered 2301 and the registry still names {$info['clID']} as sponsor: the transfer was rejected or cancelled.", 'TransferSync-ended');
+                return ['failed' => true, 'reason' => 'The transfer is no longer pending at the registry (rejected or cancelled by the current registrar).'];
+            } else {
                 throw $e;
             }
-            $transfer = ['trStatus' => 'serverApproved', 'exDate' => ok_epp_paidThrough($config, $info)];
         }
         $trStatus = $transfer['trStatus'];
 
