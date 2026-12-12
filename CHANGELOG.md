@@ -18,6 +18,10 @@ All notable changes to this project are listed here. The format follows
 - Saving the settings refuses a certificate or key path inside the WHMCS folder or the web
   server's document root (symbolic links included), because such a file may be
   downloadable over HTTP. The message gives the commands to move it and the new path.
+- PHP added the CA folder of `openssl.capath` in php.ini to the trusted CAs even with a CA
+  file set, so a server any of those CAs vouched for got the EPP password. The module now
+  also gives TLS an empty folder of its own (`lib/capath`), so only the registry CA it ships
+  with, or the file you set, is trusted. Tested with a rogue server on PHP 7.4 to 8.6.
 - An auth code the registry echoed inside `<value><domain:authInfo><domain:pw>` reached
   the error shown to admins and clients and WHMCS's failed-actions log. Every password
   and auth code of a command is now masked in error text, in all its written forms.

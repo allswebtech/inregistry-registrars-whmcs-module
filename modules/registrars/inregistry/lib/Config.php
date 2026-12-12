@@ -13,6 +13,13 @@ const MODULE = 'inregistry';
 const BUNDLED_CA_PRODUCTION = __DIR__ . '/registry-ca-production.pem';
 const BUNDLED_CA_OTE = __DIR__ . '/registry-ca-ote.pem';
 
+/**
+ * An empty folder given to TLS as 'capath'. Without it PHP adds the folder of
+ * openssl.capath in php.ini to the trusted CAs even when 'cafile' is set, and a
+ * server any of those CAs vouches for would receive the EPP password.
+ */
+const TRUSTED_CAPATH = __DIR__ . '/capath';
+
 require_once __DIR__ . '/Helper.php';
 require_once __DIR__ . '/EppClient.php';
 

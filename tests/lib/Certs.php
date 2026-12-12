@@ -32,7 +32,7 @@ final class Certs
         return self::$dir;
     }
 
-    /** Path of a generated file: ca, key, key2, cert, combined, chain, chainWrongOrder, otherCa, fullChain, caBundle, csr, encKey, server. */
+    /** Path of a generated file: ca, key, key2, cert, combined, chain, chainWrongOrder, otherCa, fullChain, caBundle, csr, encKey, server, rogueCa, rogueServer, rogueCapath. */
     public static function path($name)
     {
         self::dir();
@@ -103,5 +103,21 @@ final class Certs
         openssl_x509_export($server, $serverPem);
         openssl_pkey_export($serverKey, $serverKeyPem);
         self::put('server', $serverPem . $serverKeyPem);
+
+        // A rogue CA and a server it signed for 127.0.0.1, and a hashed CA folder
+        // (as openssl.capath in php.ini would point at) that trusts the rogue CA.
+        $rogueKey = self::key();
+        $rogueCa = openssl_csr_sign(openssl_csr_new(['commonName' => 'Rogue Root CA'], $rogueKey, $opts), null, $rogueKey, 3650, $opts, 5);
+        openssl_x509_export($rogueCa, $rogueCaPem);
+        self::put('rogueCa', $rogueCaPem);
+        $rogueServerKey = self::key();
+        $rogueServer = openssl_csr_sign(openssl_csr_new(['commonName' => '127.0.0.1'], $rogueServerKey, $opts), $rogueCa, $rogueKey, 365, $opts, 6);
+        openssl_x509_export($rogueServer, $rogueServerPem);
+        openssl_pkey_export($rogueServerKey, $rogueServerKeyPem);
+        self::put('rogueServer', $rogueServerPem . $rogueServerKeyPem);
+        $capath = self::$dir . '/rogue-capath';
+        mkdir($capath, 0700);
+        file_put_contents($capath . '/' . openssl_x509_parse($rogueCa)['hash'] . '.0', $rogueCaPem);
+        self::$files['rogueCapath'] = $capath;
     }
 }
