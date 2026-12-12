@@ -173,9 +173,16 @@ test('certificates: Save Changes names relative 1.x paths and says exactly how t
         inregistry_config_validate(array_merge($valid, ['local_cert' => $whmcs . '/certs/cert.pem', 'local_pk' => $whmcs . '/certs/key.pem']));
     }, \WHMCS\Exception\Module\InvalidConfiguration::class, 'Private Key is inside the web root');
     $m = html_entity_decode($e->getMessage(), ENT_QUOTES);
-    contains("mkdir -p {$real}/epp-certs", $m);
-    contains("mv {$whmcs}/certs/key.pem {$real}/epp-certs/", $m);
-    contains("chmod 600 {$real}/epp-certs/key.pem", $m);
+    contains("mkdir -p '{$real}/epp-certs'", $m);
+    contains("mv '{$whmcs}/certs/key.pem' '{$real}/epp-certs/'", $m);
+    contains("chmod 600 '{$real}/epp-certs/key.pem'", $m);
     contains("set Private Key to {$real}/epp-certs/key.pem", $m);
     contains("set Signed Certificate to {$real}/epp-certs/cert.pem", $m);
+
+    // A path with a space or a quote stays one shell word.
+    $odd = $whmcs . "/my certs/o'key.pem";
+    @mkdir(dirname($odd), 0700, true);
+    copy(Certs::path('key'), $odd);
+    $p = implode(' ', \AllsWeb\InRegistry\ok_epp_certificateProblems(['local_cert' => Certs::path('cert'), 'local_pk' => $odd, 'passphrase' => '', 'cafile' => '']));
+    contains("mv " . escapeshellarg($odd) . " ", $p);
 });

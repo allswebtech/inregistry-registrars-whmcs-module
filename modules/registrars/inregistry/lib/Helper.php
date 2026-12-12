@@ -715,7 +715,8 @@ function ok_epp_certificateProblems(array $settings, $now = null, $webRoot = tru
                 $dir = WebRoots::suggestion($root);
                 $base = basename($path);
                 $problems[] = "{$label} is inside the web root ({$root}), so it may be downloadable over HTTP."
-                    . " Move it to a folder outside the web root: mkdir -p {$dir} && mv {$path} {$dir}/ && chmod 600 {$dir}/{$base},"
+                    . ' Move it to a folder outside the web root: mkdir -p ' . escapeshellarg($dir) . ' && mv ' . escapeshellarg($path) . ' ' . escapeshellarg($dir . '/')
+                    . ' && chmod 600 ' . escapeshellarg($dir . '/' . $base) . ','
                     . " then set {$label} to {$dir}/{$base}.";
             }
         }
