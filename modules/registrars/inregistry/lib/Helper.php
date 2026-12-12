@@ -344,6 +344,29 @@ function ok_epp_autoRenewUnpaid($exDate, array $rgpStatus, $whmcsExpiry)
 }
 
 /**
+ * Whole years (at most $max) by which the registry date $registry is past the
+ * WHMCS date $whmcs, counting a year once the registry is within 183 days of it
+ * (dates of one domain differ by whole years; the slack absorbs time-zone and
+ * leap-day differences). Both 'Y-m-d'.
+ */
+function ok_epp_yearsAhead($registry, $whmcs, $max)
+{
+    $utc = new \DateTimeZone('UTC');
+    $e = new \DateTime($registry . ' 00:00:00', $utc);
+    $ahead = 0;
+    while ($ahead < (int) $max) {
+        $threshold = new \DateTime($whmcs . ' 00:00:00', $utc);
+        $threshold->modify('+' . ($ahead + 1) . ' years');
+        $threshold->modify('-183 days');
+        if ($e < $threshold) {
+            break;
+        }
+        $ahead++;
+    }
+    return $ahead;
+}
+
+/**
  * Paid-through date (Y-m-d) from the registry exDate; one year less while an
  * auto-renewed year is unpaid (see ok_epp_autoRenewUnpaid()).
  */
@@ -830,9 +853,24 @@ function ok_epp_RenewDomain(array $config, $domainName)
     return ok_epp_withClient($config, function ($con) use ($config, $domainName) {
         $period = isset($config['regperiod']) && is_numeric($config['regperiod']) ? (int) $config['regperiod'] : 1;
         $info = $con->domainInfo($domainName)['domain'];
+        $whmcs = WhmcsExpiry::get($config);
+        $registry = ok_epp_datePart($info['exDate']);
 
-        // An auto-renewed year not yet accepted counts as the first year paid now.
-        if (ok_epp_autoRenewUnpaid($info['exDate'], $info['rgpStatus'], WhmcsExpiry::get($config))) {
+        if ($whmcs !== '' && $registry !== '') {
+            // Years the registry is already past WHMCS's date count as paid now: a renew
+            // whose answer was lost, an auto-renewal, a renewal in the registrar console.
+            $ahead = ok_epp_yearsAhead($registry, $whmcs, $period);
+            if ($ahead > 0) {
+                $rest = $period - $ahead;
+                ok_epp_modulelog($domainName, "Registry expiry {$registry} is already {$ahead} year(s) past the WHMCS expiry {$whmcs}: "
+                    . ($rest > 0 ? "renewing {$rest} of {$period} year(s)." : "no renew command sent for {$period} year(s)."), 'RenewDomain-alreadyRenewed');
+                if ($rest <= 0) {
+                    return ['success' => true];
+                }
+                $period = $rest;
+            }
+        } elseif (ok_epp_autoRenewUnpaid($info['exDate'], $info['rgpStatus'], $whmcs)) {
+            // WHMCS's date unknown: an auto-renewed year counts as the first year paid now.
             if ($period <= 1) {
                 ok_epp_modulelog($domainName, 'Registry auto-renewal (autoRenewPeriod) accepted as this renewal; no renew command sent.', 'RenewDomain-autoRenew');
                 return ['success' => true];
