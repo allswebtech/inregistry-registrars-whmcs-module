@@ -29,13 +29,13 @@ function inregistry_GetConfigArray()
             'FriendlyName' => 'Signed Certificate',
             'Type' => 'text',
             'Default' => 'csr-signed.pem',
-            'Description' => 'Absolute path, outside the web root, to the PEM client certificate signed by the registry.',
+            'Description' => 'Absolute path, outside the web root, to the PEM client certificate signed by the registry. The certificate alone or with its CA chain (your certificate first).',
         ],
         'local_pk' => [
             'FriendlyName' => 'Private Key',
             'Type' => 'text',
             'Default' => 'username-key.pem',
-            'Description' => 'Absolute path, outside the web root, to the PEM private key of the certificate.',
+            'Description' => 'Absolute path, outside the web root, to the PEM private key of the certificate. Leave empty if the key is in the certificate file.',
         ],
         'passphrase' => [
             'FriendlyName' => 'Pass Phrase',
@@ -46,7 +46,7 @@ function inregistry_GetConfigArray()
         'cafile' => [
             'FriendlyName' => 'Registry CA Certificate (optional)',
             'Type' => 'text',
-            'Description' => 'Absolute path to the registry CA certificate (PEM). When set, the registry server certificate is verified.',
+            'Description' => 'Absolute path to the registry server CA certificate or chain (PEM). Empty: in production the CA shipped with the module is used; in OT&E the server is not verified.',
         ],
         'clid' => [
             'FriendlyName' => 'Client ID',

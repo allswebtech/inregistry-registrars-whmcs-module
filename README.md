@@ -54,8 +54,13 @@ Under the hood:
 - Extensions are negotiated from the server greeting, so the module only uses what the
   registry advertises.
 - Passwords longer than 16 characters are sent with the EPP Login Security extension
-  (RFC 8807) when the registry supports it.
-- Optional verification of the registry's TLS certificate against the registry CA file.
+  (RFC 8807) when the registry offers it. The production registry does not offer it
+  (December 2026), so keep the EPP password at 6 to 16 characters.
+- The registry's TLS certificate is verified: in production against the registry CA that
+  ships with the module (or your own CA file), in OT&E against the CA file you set.
+- The certificate, key and CA files are checked when you save the settings, and an
+  expired certificate, a key that does not match, a wrong pass phrase or a file inside
+  the web root is named in plain words.
 - Every request and response goes to the WHMCS **Module Log**, with the login password
   and all domain and contact auth codes masked. Nothing is written to web-reachable files.
 - No Composer packages and no ionCube: plain PHP that you can read.
@@ -90,8 +95,13 @@ Under the hood:
    ```bash
    mkdir -p /home/whmcs/epp-certs
    cp registrar-cert.pem registrar-key.pem /home/whmcs/epp-certs/
+   chmod 700 /home/whmcs/epp-certs
    chmod 600 /home/whmcs/epp-certs/*.pem
    ```
+
+   Never put them in the WHMCS folder, in `public_html` or anywhere else the web server
+   serves: anyone who can download the key can act as your registrar account. The module
+   refuses to save such a path.
 
 4. In WHMCS go to **Configuration → System Settings → Domain Registrars**, find
    **IN Registry** and click **Activate**.
@@ -107,10 +117,10 @@ transfer cycle against the registry's test system before you go live.
 
 | Setting | What to enter |
 |---|---|
-| **Signed Certificate** | Absolute path to the client certificate (PEM) the registry issued to you, for example `/home/whmcs/epp-certs/registrar-cert.pem` |
+| **Signed Certificate** | Absolute path to the client certificate (PEM) the registry issued to you, for example `/home/whmcs/epp-certs/registrar-cert.pem`. Any of the registrar console's downloads works: the certificate alone, the certificate with the client CA, or the full chain. Your certificate must be the first one in the file |
 | **Private Key** | Absolute path to the private key (PEM) that belongs to the certificate. Leave empty if the key is in the same file as the certificate |
-| **Pass Phrase** | Pass phrase of the private key, if it has one |
-| **Registry CA Certificate** (optional) | Absolute path to the registry's CA certificate (PEM). When set, the module verifies the registry's TLS certificate and host name. Recommended for production |
+| **Pass Phrase** | Pass phrase of the private key, if it has one. Leave empty for an unencrypted key |
+| **Registry CA Certificate** (optional) | Absolute path to the registry's server CA certificate or CA chain (PEM). Leave empty in production: the module then verifies the registry against the CA it ships with (*TRS Production Server Root CA 2026*, valid to 4 March 2031). In OT&E, set the OT&E CA file to have the server verified. A chain file that also holds expired CA certificates is fine |
 | **Client ID** | Your EPP login (registrar ID) |
 | **Password** | Your EPP password |
 | **Identity Prefix** | Up to 4 letters or digits. The module puts it at the start of every contact ID and transaction ID it creates |
@@ -131,8 +141,9 @@ OT&E and production have separate credentials and certificates.
 - Registry status page: <https://www.tucowsregistrystatus.com/>
 - Registry support for registrars:
   [Tucows Registry knowledge base, NIXI section](https://support.tucowsregistry.com/support/solutions/201000106008)
-- The registry authenticates you by client certificate. According to the registry's
-  documentation, IP allow-listing is not required on this platform.
+- The registry authenticates you by client certificate and password, and its EPP
+  Technical Operations Guide also lists IP address access lists: make sure the WHMCS
+  server's outbound IP address is allowed for your registrar account.
 
 ## How the module behaves
 
@@ -208,7 +219,11 @@ to see the exact EPP request and the registry's answer.
 | `Authentication error` (2200) | Wrong client ID or password, or the certificate does not belong to this client ID |
 | `Object does not exist` (2303) when saving nameservers on 1.x | 1.x did not create missing host objects. 2.x does |
 | `Parameter value policy error` (2306) on a contact | The registry rejected a contact field. The Module Log shows which one |
-| Certificate verification fails after you set *Registry CA Certificate* | The CA file is not the one that issued the registry's server certificate. Use the CA file for the environment you connect to (OT&E or production) |
+| `The registry's server certificate could not be verified` | The CA file is not the one that issued the registry's server certificate. Use the CA file for the environment you connect to (OT&E or production). If the registry has moved to a new CA, set *Registry CA Certificate* to the new CA file from the registrar console |
+| `Signed Certificate expired on …`, `Private Key does not belong to the Signed Certificate`, `put your certificate (…) first` | Shown when you save the settings and with every failed connection. Install the certificate the registry issued for your current key, with your certificate first in the file |
+| `… is inside the web root` | Move the certificate and key outside the WHMCS folder and the web server's document root, then update the paths |
+| `Command syntax error (EPP 2001)` on login with a long password | The production registry does not offer RFC 8807, so passwords are limited to 16 characters. Set a shorter password in the registrar console |
+| `only English letters, digits and ASCII punctuation in contact details` | The registry accepts ASCII only in the international postal address. Change the named field in the client's details |
 
 Check the handshake from the WHMCS server with OpenSSL:
 
@@ -222,12 +237,41 @@ A working connection prints the certificate chain and then an XML `<greeting>`.
 
 ## Upgrading from 1.x
 
-1. Back up `modules/registrars/inregistry`.
-2. Replace the folder with the one from the new release. Your saved settings stay as
-   they are: all setting names are unchanged.
-3. Delete the old `modules/registrars/inregistry/logs` folder. Version 2 does not use it,
+Version 2 reads the settings that 1.x saved: the setting names (`local_cert`, `local_pk`,
+`passphrase`, `clid`, `pw`, `identityprefix`, `TestMode`) are unchanged, and the upgrade
+changes nothing in WHMCS's database. To go back, put the old files back.
+
+1. Back up the folder `modules/registrars/inregistry`.
+2. If your certificate or key is inside the WHMCS folder or the web root, move it outside
+   first (see [Installation](#installation)). 1.x did not check this; 2.x refuses such a
+   path when you save the settings.
+3. Replace all files in `modules/registrars/inregistry` with the ones from the release,
+   including `lib/registry-ca-production.pem`.
+4. Delete the old `modules/registrars/inregistry/logs` folder. Version 2 does not use it,
    and old debug logs in it can contain EPP passwords and auth codes.
-4. Open the registrar settings and click **Save Changes** once to test the connection.
+5. Open the registrar settings, correct the certificate and key paths if you moved them,
+   leave *Registry CA Certificate* empty in production, and click **Save Changes**. The
+   module checks the files and then logs in to the registry.
+6. Open one domain in WHMCS and check that nameservers, lock and expiry date are shown.
+
+What works differently from 1.x:
+
+- **TLS verification.** 1.x never verified the registry's server certificate. 2.x does in
+  production, with the CA it ships with or the file you set.
+- **Identity Prefix** must be letters and digits only (1.x accepted any 4 characters).
+  This is checked when you save; saved settings keep working until then.
+- **Expiry dates.** The sync reports the registry's date in UTC. 1.x converted it to the
+  server's time zone, which on a server ahead of UTC (India) made some dates one day
+  later, so the first sync can move such a date back by one day. While a domain is in the
+  45-day auto-renew grace period, the sync reports the paid-through date (see
+  [Auto-renew grace period](#auto-renew-grace-period)).
+- **Get EPP Code** sets and shows a new auth code when the registry does not return the
+  current one.
+- **Errors** include the EPP result code, and contact data with characters outside ASCII
+  is refused with the field named instead of the registry's bare error.
+
+Rollback: put the backed-up folder back. The only thing version 2 adds to WHMCS is the
+*Registry CA Certificate* setting, which 1.x ignores.
 
 What changed is listed in the [changelog](CHANGELOG.md).
 
@@ -270,7 +314,9 @@ php tests/run.php
 ```
 
 They validate every EPP command the module can send against the official IETF XML
-schemas (in `tests/xsd`) and run the WHMCS functions against a scripted registry. The
+schemas (in `tests/xsd`), run the WHMCS functions against a scripted registry, and check
+certificate handling with real TLS handshakes against a test server on `127.0.0.1` (the
+tests never contact the registry). The
 same suite runs in GitHub Actions on PHP 7.4 to 8.4. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Security

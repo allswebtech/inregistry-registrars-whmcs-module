@@ -38,6 +38,7 @@ Remove passwords, auth codes and personal data before you post a log.
 | `modules/registrars/inregistry/lib/EppClient.php` | The EPP client: connection, framing, commands, response parsing |
 | `modules/registrars/inregistry/lib/Helper.php` | One function per WHMCS action, built on the client |
 | `modules/registrars/inregistry/lib/Config.php` | Connection settings and log masking |
+| `modules/registrars/inregistry/lib/registry-ca-production.pem` | CA of the production EPP server certificate, used when *Registry CA Certificate* is empty |
 | `tests/` | Test runner, WHMCS stubs and the IETF XML schemas |
 
 By contributing you agree that your contribution is licensed under the MIT license.

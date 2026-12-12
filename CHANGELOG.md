@@ -4,6 +4,42 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] - Unreleased
+
+### Security
+
+- In production the registry's TLS certificate is now verified even when *Registry CA
+  Certificate* is empty, against the registry CA that ships with the module
+  (`lib/registry-ca-production.pem`, *TRS Production Server Root CA 2026*, valid to
+  4 March 2031). OT&E keeps verifying only with a CA file you set.
+- A configured CA file that PHP could not read switched verification off without a word.
+  It now stops the connection with a clear message.
+- Saving the settings refuses a certificate or key path inside the WHMCS folder or the web
+  server's document root (symbolic links included), because such a file may be
+  downloadable over HTTP.
+
+### Fixed
+
+- Certificate problems were reported only as a failed TLS handshake. Saving the settings,
+  and every failed connection, now name the problem: an expired or not yet valid client
+  certificate, a key that belongs to another certificate, a CA certificate placed before
+  your certificate, a CSR or key instead of a certificate, an encrypted key without or
+  with a wrong pass phrase, a CA file without a valid certificate. Certificate files with
+  the full chain, including expired CA certificates after yours, are accepted.
+- Contact data with characters outside ASCII failed with the registry's bare
+  "Parameter value syntax error (2005)" after the registration had started. It is now
+  refused before anything is sent, naming the field and the character.
+- *Register Nameserver* reported success for a nameserver that already existed with
+  another IP address, without changing it. It now names the current address and points
+  to *Modify Nameserver*.
+- A login refused because the password is longer than 16 characters now says why: the
+  production registry does not offer the Login Security extension.
+
+### Changed
+
+- README: the upgrade steps from 1.x, what behaves differently, and the rollback; the
+  registry's IP access lists; the certificate formats the registrar console offers.
+
 ## [2.0.0] - 2026-11-14
 
 Version 2 makes the module work on the registry platform NIXI has used since 28 May 2025
@@ -100,6 +136,7 @@ Not published as a tagged release; this is the state of the `main` branch at com
 
 - First release.
 
+[2.1.0]: https://github.com/allswebtech/inregistry-registrars-whmcs-module/releases
 [2.0.0]: https://github.com/allswebtech/inregistry-registrars-whmcs-module/releases
 [1.0.2]: https://github.com/allswebtech/inregistry-registrars-whmcs-module/releases/tag/v1.0.2
 [1.0.1]: https://github.com/allswebtech/inregistry-registrars-whmcs-module/releases/tag/v1.0.1
