@@ -27,6 +27,7 @@ require MODULE_DIR . '/inregistry.php';
 require __DIR__ . '/lib/Schema.php';
 require __DIR__ . '/lib/FakeRegistry.php';
 require __DIR__ . '/lib/ScriptedEppClient.php';
+require __DIR__ . '/lib/Certs.php';
 
 final class AssertionFailed extends \Exception
 {

@@ -7,3 +7,4 @@ error_log
 *.key
 *.crt
 *.zip
+!/modules/registrars/inregistry/lib/registry-ca-production.pem
