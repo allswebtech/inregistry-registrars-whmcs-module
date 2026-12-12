@@ -181,3 +181,94 @@ test('errors: in the client area a failed connection shows a generic line; detai
     };
     contains('Could not connect to tls://127.0.0.1:9', inregistry_GetNameservers(params())['error']);
 });
+
+/** Everything an error log or activity log could print of $e: text, traces with full arguments, previous ones. */
+function exceptionDump(\Throwable $e)
+{
+    $out = '';
+    for ($x = $e; $x !== null; $x = $x->getPrevious()) {
+        $out .= (string) $x . "\n";
+        foreach ($x->getTrace() as $frame) {
+            $out .= print_r($frame['args'] ?? [], true) . var_export(array_map(function ($a) {
+                return is_object($a) ? get_class($a) : $a;
+            }, $frame['args'] ?? []), true);
+        }
+    }
+    return $out;
+}
+
+test('errors: no secret in the trace of an exception that leaves the module (zend.exception_ignore_args=0)', function () {
+    $previous = ini_set('zend.exception_ignore_args', '0');
+    try {
+        $secrets = ['pw' => 'Trace-Pw-77-zz', 'passphrase' => 'Trace-Pass-Phrase-88', 'transfersecret' => 'Trace-Auth-Code-99'];
+        $p = params($secrets);
+        $cases = [];
+        $moduleRegistry = function () {
+            $r = new FakeRegistry();
+            $r->addContact('CON1');
+            $r->addDomain('example.in', ['exDate' => strtotime('2099-06-30 10:00:00 UTC')]);
+            return fake($r);
+        };
+
+        // The domain page (GetDomainInformation throws by the WHMCS contract): a registry error ...
+        $cases['domain page, registry error'] = function () use ($p, $moduleRegistry) {
+            $r = $moduleRegistry();
+            $r->failures['info:domain'] = ['code' => 2303, 'msg' => 'Object does not exist'];
+            inregistry_GetDomainInformation($p);
+        };
+        // ... the module table failing inside the session ...
+        $cases['domain page, table cannot be created'] = function () use ($p, $moduleRegistry) {
+            $moduleRegistry();
+            \WHMCS\Database\Capsule::$failCreate = new \RuntimeException('CREATE command denied');
+            inregistry_GetDomainInformation($p);
+        };
+        // ... and a PHP error after the session (the previous exception carries the deep frames).
+        $cases['domain page, PHP error'] = function () use ($p, $moduleRegistry) {
+            $moduleRegistry();
+            \AllsWeb\InRegistry\ModuleTable::ensure();
+            \AllsWeb\InRegistry\WhmcsExpiry::$resolver = function () {
+                return '2098-06-30'; // the registry is a year further: the renewal records are read
+            };
+            \WHMCS\Database\Capsule::$failTable['mod_inregistry'] = new \Error('database gone');
+            inregistry_GetDomainInformation($p);
+        };
+        // Save Changes: a refused login, a certificate problem, a PHP error.
+        $valid = ['clid' => 'REGISTRAR1', 'local_cert' => Certs::path('cert'), 'local_pk' => Certs::path('encKey'), 'cafile' => '', 'identityprefix' => 'AB12', 'pw' => $secrets['pw']];
+        $cases['Save Changes, login refused'] = function () use ($valid) {
+            $r = fake();
+            $r->failures['login'] = ['code' => 2200, 'msg' => 'Authentication error'];
+            inregistry_config_validate($valid + ['passphrase' => 'secret-pass']);
+        };
+        $cases['Save Changes, wrong pass phrase'] = function () use ($valid, $secrets) {
+            fake();
+            inregistry_config_validate($valid + ['passphrase' => $secrets['passphrase']]);
+        };
+        $cases['Save Changes, PHP error'] = function () use ($valid) {
+            \AllsWeb\InRegistry\ClientFactory::$factory = function () {
+                throw new \TypeError('boom');
+            };
+            \WHMCS\Database\Capsule::$failTable['mod_inregistry'] = new \Error('database gone');
+            inregistry_config_validate($valid + ['passphrase' => 'secret-pass']);
+        };
+        foreach ($cases as $name => $fn) {
+            \WHMCS\Database\Capsule::$tables = [];
+            \WHMCS\Database\Capsule::$schemas = [];
+            \WHMCS\Database\Capsule::$failTable = [];
+            $e = null;
+            try {
+                $fn();
+            } catch (\Throwable $caught) {
+                $e = $caught;
+            }
+            ok($e !== null, "{$name}: an exception reaches WHMCS");
+            ok(!$e instanceof \Error || strpos($e->getMessage(), 'undefined function') === false, "{$name}: the case ran: " . $e->getMessage());
+            $dump = exceptionDump($e);
+            foreach ($secrets + ['pass phrase of the test key' => 'secret-pass'] as $what => $secret) {
+                notContains($secret, $dump, "{$name}: {$what}");
+                notContains(substr($secret, 0, 15), $dump, "{$name}: {$what} (15-character trace form)");
+            }
+        }
+    } finally {
+        ini_set('zend.exception_ignore_args', $previous === false ? '1' : $previous);
+    }
+});

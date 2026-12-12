@@ -74,7 +74,23 @@ function inregistry_GetConfigArray()
     ];
 }
 
+/**
+ * Save Changes of the registrar settings. Throws InvalidConfiguration (WHMCS's
+ * contract); every exception leaves without call arguments in its trace.
+ */
 function inregistry_config_validate($params)
+{
+    try {
+        inregistry_config_check(is_array($params) ? $params : []);
+    } catch (\WHMCS\Exception\Module\InvalidConfiguration $e) {
+        throw \AllsWeb\InRegistry\ok_epp_safeException($e, get_class($e), '', \AllsWeb\InRegistry\ok_epp_paramSecrets($params));
+    } catch (\Throwable $e) {
+        \AllsWeb\InRegistry\ok_epp_modulelog(get_class($e), $e->getMessage(), 'config-error');
+        throw \AllsWeb\InRegistry\ok_epp_safeException($e, \WHMCS\Exception\Module\InvalidConfiguration::class, 'Module error: ', \AllsWeb\InRegistry\ok_epp_paramSecrets($params));
+    }
+}
+
+function inregistry_config_check(array $params)
 {
     $value = function ($key) use ($params) {
         return isset($params[$key]) && is_scalar($params[$key]) ? trim((string) $params[$key]) : '';
@@ -425,8 +441,10 @@ function inregistry_GetDomainInformation($params)
         }
         return $domain;
     } catch (\Exception $e) {
-        throw $e;
+        // Thrown to WHMCS without call arguments in the trace (README, Security).
+        throw \AllsWeb\InRegistry\ok_epp_safeException($e, \Exception::class, '', \AllsWeb\InRegistry\ok_epp_paramSecrets($params));
     } catch (\Throwable $e) {
-        throw new \Exception('Module error: ' . $e->getMessage(), 0, $e);
+        \AllsWeb\InRegistry\ok_epp_modulelog(get_class($e), $e->getMessage(), 'module-error');
+        throw \AllsWeb\InRegistry\ok_epp_safeException($e, \Exception::class, 'Module error: ', \AllsWeb\InRegistry\ok_epp_paramSecrets($params));
     }
 }

@@ -25,6 +25,11 @@ All notable changes to this project are listed here. The format follows
 - An auth code the registry echoed inside `<value><domain:authInfo><domain:pw>` reached
   the error shown to admins and clients and WHMCS's failed-actions log. Every password
   and auth code of a command is now masked in error text, in all its written forms.
+- With `zend.exception_ignore_args=0` (common, and PHP before 8.2 has no
+  `#[\SensitiveParameter]`), an exception the module threw to WHMCS (Save Changes, the
+  domain page) carried every function's arguments in its trace, the EPP password, the pass
+  phrase and auth codes among them, and WHMCS writes such traces to its logs. Those
+  exceptions now leave the module without call arguments and with secrets masked.
 - Connection errors name the CA path and the certificate's CN and expiry. Outside the
   admin area and the cron they now read "The domain registry cannot be reached right
   now"; the full text goes to the Module Log, which had no entry for a failed connection.
