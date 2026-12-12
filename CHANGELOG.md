@@ -29,10 +29,14 @@ All notable changes to this project are listed here. The format follows
 
 - **A renew retried after a lost answer renewed again.** The registry ended a year ahead
   of WHMCS and the registrar paid twice. Every renewal is now recorded in the new table
-  `mod_inregistry` before it is sent; a retry sends the same command with the same
-  `curExpDate`, so the registry carries it out at most once, whatever the sync did in
-  between. Years the registry already has exactly past WHMCS's date (its own
-  auto-renewal, a renewal in the registrar console) are not renewed again.
+  `mod_inregistry` before it is sent. A retry of the same renewal (same years, same WHMCS
+  expiry date) sends the same command with the same `curExpDate`, which the registry
+  refuses once the first attempt was carried out (RFC 5731 §3.2.3). Any other renewal
+  settles the old record against the registry first and never sends its years. Years
+  the registry already has exactly past WHMCS's date are not renewed again; the record's
+  target is WHMCS's date plus the years paid, so an unpaid year never shows as paid. A
+  renew that ends past its expected date writes an `ERROR: possible double renewal` line
+  to the Module Log.
 - **An unpaid auto-renewal showed as paid.** The registry renews .IN domains itself and
   bills the registrar; after the 45-day grace period the sync reported the registry's new
   date, so WHMCS showed the domain active for a year nobody paid. The sync now compares
@@ -43,8 +47,9 @@ All notable changes to this project are listed here. The format follows
   The sync now reports `transferredAway` when `domain:info` names another sponsor without
   returning the auth code, or refuses with 2201 *not authorized to access domain object*
   for a name `domain:check` reports as existing. Any other error, any other 2201
-  included, stays an error, and more than 3 domains within 24 hours stop the flagging
-  with a request to check the *Client ID* setting.
+  included, stays an error. A 4th domain within 24 hours trips a breaker that stops all
+  such reports until the registrar settings are saved again, with a request to check the
+  *Client ID* setting.
 - Certificate problems were reported only as a failed TLS handshake. Saving the settings,
   and every failed connection, now name the problem: an expired or not yet valid client
   certificate, a key that belongs to another certificate, a CA certificate placed before
@@ -65,7 +70,8 @@ All notable changes to this project are listed here. The format follows
 ### Added
 
 - The table `mod_inregistry`, the only one the module adds to the WHMCS database,
-  created on first use: renewals sent and domains reported as transferred away.
+  created the first time the module renews or syncs a domain or shows a domain page:
+  renewal records, transferred-away slots and the breaker's latch.
 
 ### Changed
 

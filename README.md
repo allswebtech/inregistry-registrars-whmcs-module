@@ -183,21 +183,39 @@ not renew within the 45 days**, otherwise the registry charges you for the year.
 ### Renewals
 
 Every renewal is recorded in the module's table `mod_inregistry` before the renew
-command is sent: the registry expiry date it starts from (`curExpDate`), the years and
-the target date.
+command is sent. The record holds the registry expiry it starts from (`curExpDate`), the
+years sent, the years WHMCS asked for, WHMCS's expiry date *W* at that moment, and the
+target: *W* plus the years asked for, the date WHMCS will show.
 
-- **A retry is safe.** When the registry's answer is lost (time-out, dropped connection),
-  the record stays *pending*. The next attempt for the domain sends the same command
-  again with the same `curExpDate`. The registry carries it out only if the first attempt
-  did not; if the first one did, the registry refuses it, the module sees the target date
-  at the registry, settles the record and answers success. This holds whatever the sync
-  did in between.
+- **A retry of the same renewal is safe.** When the registry's answer is lost (time-out,
+  dropped connection, 2400, 2500–2502) the record stays *pending*. A new call for the
+  same renewal, with the same years and the same *W*, sends the same command again with
+  the same `curExpDate`. RFC 5731 §3.2.3 defines `curExpDate` for exactly this: it is the
+  date the current validity period ends, so that repeated renew commands do not lead to
+  several unanticipated renewals, and a server refuses a renew whose `curExpDate` is not
+  the current expiry. So the registry carries it out only if the first attempt did not.
+  If the first one did, the registry refuses the retry, the module finds the expected
+  date at the registry, marks the record *done* and answers success.
+- **Any other renewal starts fresh.** A call with other years or another *W* first
+  settles a pending record against the registry: *done* if its renew was carried out,
+  *abandoned* if the registry did not move, *closed* otherwise. A definite refusal (any
+  other 2xxx answer) at an unchanged registry date marks the record *failed*. No call
+  ever sends the years of another call.
 - **Years the registry already has are not renewed again.** When the registry date is
   exactly one or more years past *W* (its own auto-renewal, a renewal in the registrar
   console), those years are the ones being paid: a 1-year renewal sends no command, a
-  2-year renewal renews one year. A gap that is not whole years is no renewed year.
+  2-year renewal renews one year. A gap that is not whole years is no renewed year. The
+  record's target is still *W* plus the years paid, never the registry date.
 - With *W* unknown, a domain in the auto-renew grace period counts the auto-renewed year
   as the first renewed year.
+- If a renew ends past the date it should reach (a registry that did not refuse an old
+  `curExpDate`), the Module Log gets an `ERROR: possible double renewal` line (action
+  `RenewDomain-DOUBLE-RENEWAL`).
+
+**After a failed renewal in WHMCS,** retry it before the next domain sync, or close the
+queue item if the sync has already shown the new expiry date: the sync cron marks a
+pending record done once the registry shows its renew was carried out, and after that a
+renewal is a new one. Opening the domain page changes nothing.
 
 The Module Log says why for each of these.
 
@@ -213,18 +231,27 @@ What the sync cron (and the domain page) reports to WHMCS, with the registry dat
 | Any other 2201, and any other error (time-outs, 2303, 2400, a refused login, …) | an error; nothing changes in WHMCS |
 | *R* = *W* | *R* |
 | *R* < *W* | *R*. The Module Log warns that WHMCS counted more than the registry has |
-| *R* > *W* and a renewal in `mod_inregistry` has *R* as its target | *R* (this module's renew) |
+| *R* > *W* and a *done* renewal in `mod_inregistry` has *R* as its target | *R* (this module's renew) |
+| *R* > *W* and a *done* renewal has *W* as its target | *W*: WHMCS shows what was paid, the registry's further years were not paid here. Logged |
 | *R* > *W*, no such renewal, *W* more than one day ahead | *R* (renewed in the registrar console). Logged |
 | *R* > *W*, no such renewal, *W* today, tomorrow or past | *W*, expired once *W* has passed. The registry renewed the domain itself and the customer has not paid. The Module Log names *R* |
 | *W* unknown | *R*, or *R* minus one year in the auto-renew grace period |
 
-Expired means the reported date is before today (UTC).
+Expired means the reported date is before today (UTC). Before these rules, the sync cron
+marks *pending* renewals *done* whose renew the registry date shows carried out; the
+domain page only reads.
 
-**A circuit breaker** stops `transferredAway` when it would mark more than 3 domains
-within 24 hours: the 4th and later get an error asking you to check the *Client ID*
-setting, because a Client ID written differently from the registry's `domain:clID` would
-make every domain look transferred. Check one `domain:info` answer in the Module Log: its
-`domain:clID` must be your Client ID.
+**A circuit breaker** stops `transferredAway` when a 4th domain would be marked within
+24 hours, because a Client ID written differently from the registry's `domain:clID` would
+make every domain look transferred. Once tripped it stays tripped: every further report
+is an error asking you to check the *Client ID* setting. Check one `domain:info` answer in
+the Module Log (its `domain:clID` must be your Client ID), then open the registrar
+settings and click **Save Changes**: a successful save resets the breaker. Without the
+admin area, this SQL does the same:
+
+```sql
+DELETE FROM mod_inregistry WHERE kind IN ('breaker', 'away');
+```
 
 **For the first sync after an upgrade, switch on *Domain Sync Notify Only*** (WHMCS,
 Configuration → System Settings → Automation Settings, Domain Sync Settings). WHMCS then
@@ -234,8 +261,9 @@ they look right.
 ### The module's table
 
 `mod_inregistry` is the only table the module adds to the WHMCS database. It is created
-on first use (the first renewal or sync), and holds the renewals sent (`kind` = `renew`)
-and the domains reported as transferred away (`kind` = `away`). The module never
+the first time the module renews a domain, syncs a domain or shows a domain page. It
+holds the renewals (`kind` = `renew`), the three slots of domains reported as transferred
+away within 24 hours (`kind` = `away`) and the breaker's latch (`kind` = `breaker`). The module never
 changes WHMCS's own tables except the status of a domain whose transfer you cancel with
 the *Cancel Domain Transfer* button. If the table cannot be created, a renewal sends
 nothing and reports the error. You can drop the table after a rollback to 1.x, which does
