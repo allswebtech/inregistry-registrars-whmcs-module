@@ -386,7 +386,7 @@ function inregistry_GetDomainInformation($params)
             $current = \WHMCS\Domain\Registrar\Domain::STATUS_ACTIVE;
         }
 
-        $expiry = \AllsWeb\InRegistry\ok_epp_paidThrough($params, $info);
+        $expiry = \AllsWeb\InRegistry\ok_epp_syncExpiry($params, $info, $domainName);
         $domain = (new \WHMCS\Domain\Registrar\Domain())
             ->setDomain($info['name'] !== '' ? $info['name'] : $domainName)
             ->setNameservers($nameservers)

@@ -512,3 +512,57 @@ test('flow: a renew retried after a lost answer is not sent twice', function () 
     IR\ok_epp_RenewDomain(params(['regperiod' => 1]), 'example.in');
     eq(1, count($r->commandsFor('renew:domain')));
 });
+
+/** Registry state $days after WHMCS's expiry date W, auto-renewed $years year(s) on W. */
+function autoRenewedDaysAgo($days, $rgp, $years = 1)
+{
+    $w = gmdate('Y-m-d', strtotime("-{$days} days"));
+    $r = registryWithDomain(['exDate' => strtotime("{$w} 10:00:00 UTC +{$years} years"), 'rgp' => $rgp ? ['autoRenewPeriod'] : []]);
+    whmcsExpiry($w);
+    return [$r, $w, gmdate('Y-m-d', $r->domains['example.in']['exDate'])];
+}
+
+test('flow: Sync never extends a domain the customer has not paid for (grace days 44, 45, 46, multi-year)', function () {
+    $cases = [
+        'day 44, in autoRenewPeriod' => [44, true, 1],
+        'day 45, in autoRenewPeriod' => [45, true, 1],
+        'day 45, grace just ended' => [45, false, 1],
+        'day 46, after the grace' => [46, false, 1],
+        'day 400, registry renewed twice' => [400, false, 2],
+        'three years behind' => [800, false, 3],
+    ];
+    foreach ($cases as $name => $case) {
+        list($r, $w, $e) = autoRenewedDaysAgo($case[0], $case[1], $case[2]);
+        $GLOBALS['__modulelog'] = [];
+        eq(['expired' => true, 'expirydate' => $w], IR\ok_epp_SyncDomain(params(), 'example.in'), $name);
+        eq($w, inregistry_GetDomainInformation(params())->values['ExpiryDate']->toDateString(), $name . ': domain page');
+        $logged = implode("\n", array_column($GLOBALS['__modulelog'], 'response'));
+        contains("registry expiry {$e}", $logged, $name . ': Module Log names the registry date');
+    }
+
+    // The customer pays one year late (day 46): no renew is sent (the registry has the
+    // year already), WHMCS moves W forward, and the next sync reports the registry date.
+    list($r, $w, $e) = autoRenewedDaysAgo(46, false);
+    eq(['success' => true], IR\ok_epp_RenewDomain(params(['regperiod' => 1]), 'example.in'));
+    eq([], $r->commandsFor('renew:domain'));
+    whmcsExpiry($e);
+    eq(['active' => true, 'expirydate' => $e], IR\ok_epp_SyncDomain(params(), 'example.in'));
+});
+
+test('flow: Sync reports a renewal made in the registrar console while the WHMCS date is still ahead', function () {
+    $w = gmdate('Y-m-d', strtotime('+30 days'));
+    $r = registryWithDomain(['exDate' => strtotime("{$w} 10:00:00 UTC +1 year")]);
+    whmcsExpiry($w);
+    $e = gmdate('Y-m-d', $r->domains['example.in']['exDate']);
+    eq(['active' => true, 'expirydate' => $e], IR\ok_epp_SyncDomain(params(), 'example.in'));
+
+    // An expired domain the registry did not renew stays expired on its own date.
+    $w = gmdate('Y-m-d', strtotime('-10 days'));
+    registryWithDomain(['exDate' => strtotime("{$w} 10:00:00 UTC")]);
+    whmcsExpiry($w);
+    eq(['expired' => true, 'expirydate' => $w], IR\ok_epp_SyncDomain(params(), 'example.in'));
+
+    // Day 0: the registry auto-renewed today, WHMCS's date is today.
+    list($r, $w) = autoRenewedDaysAgo(0, true);
+    eq(['active' => true, 'expirydate' => $w], IR\ok_epp_SyncDomain(params(), 'example.in'));
+});

@@ -383,6 +383,27 @@ function ok_epp_expiryDate($exDate, $unpaidAutoRenew = false)
     return sprintf('%04d-%02d-%02d', $year - 1, $month, $day);
 }
 
+/**
+ * Expiry date to report to WHMCS (Sync, domain page). The registry renews
+ * .IN domains itself on their expiry date and bills the registrar, so a
+ * registry date past WHMCS's date says nothing about what the customer paid.
+ * When WHMCS's date has passed and the registry is at least a year further,
+ * WHMCS's own date is kept (the domain shows expired until the customer
+ * renews; that renewal sends no renew for the years the registry has).
+ * Otherwise the paid-through date of ok_epp_paidThrough().
+ */
+function ok_epp_syncExpiry(array $params, array $info, $domainName = '')
+{
+    $whmcs = WhmcsExpiry::get($params);
+    $registry = ok_epp_datePart($info['exDate']);
+    if ($whmcs !== '' && $registry !== '' && $whmcs < gmdate('Y-m-d') && ok_epp_yearsAhead($registry, $whmcs, 1) > 0) {
+        ok_epp_modulelog($domainName, "WHMCS expiry {$whmcs} has passed and the registry expiry {$registry} is later: the registry renewed"
+            . " the domain, the customer has not paid for it in WHMCS. Reporting {$whmcs} (expired).", 'Sync-unpaidRenewal');
+        return $whmcs;
+    }
+    return ok_epp_expiryDate($info['exDate'], ok_epp_autoRenewUnpaid($info['exDate'], $info['rgpStatus'], $whmcs));
+}
+
 /** Paid-through date for a domainInfo result, using WHMCS's stored expiry. */
 function ok_epp_paidThrough(array $params, array $info)
 {
@@ -1036,7 +1057,7 @@ function ok_epp_SyncDomain(array $config, $domainName)
 {
     return ok_epp_withClient($config, function ($con) use ($config, $domainName) {
         $info = $con->domainInfo($domainName)['domain'];
-        $expiry = ok_epp_paidThrough($config, $info);
+        $expiry = ok_epp_syncExpiry($config, $info, $domainName);
         if ($expiry === '') {
             throw new EppException('Empty expDate date for domain: ' . $domainName);
         }
