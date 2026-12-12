@@ -443,7 +443,7 @@ final class WebRoots
         return $roots;
     }
 
-    /** The web root that holds $path (as given, or after resolving links), or ''. */
+    /** The outermost web root that holds $path (as given, or after resolving links), or ''. */
     public static function holding($path)
     {
         // The path as given, with its folder resolved (a link in the web root
@@ -457,14 +457,26 @@ final class WebRoots
         if ($real !== false) {
             $paths[] = $real;
         }
+        $holding = '';
         foreach (self::get() as $root) {
             foreach ($paths as $p) {
-                if (strpos($p . '/', rtrim($root, '/') . '/') === 0) {
-                    return $root;
+                if (strpos($p . '/', rtrim($root, '/') . '/') === 0 && ($holding === '' || strlen($root) < strlen($holding))) {
+                    $holding = $root;
                 }
             }
         }
-        return '';
+        return $holding;
+    }
+
+    /** A folder next to the outermost web root $root, outside every web root, for the EPP files. */
+    public static function suggestion($root)
+    {
+        $parent = dirname($root);
+        $dir = rtrim($parent, '/') . '/epp-certs';
+        if ($parent === '/' || $parent === '.' || self::holding($dir) !== '') {
+            return '/home/<user>/epp-certs';
+        }
+        return $dir;
     }
 }
 
@@ -514,8 +526,11 @@ function ok_epp_certificateProblems(array $settings, $now = null, $webRoot = tru
         foreach (['Signed Certificate' => $certPath, 'Private Key' => $keyPath] as $label => $path) {
             $root = $path !== '' ? WebRoots::holding($path) : '';
             if ($root !== '') {
+                $dir = WebRoots::suggestion($root);
+                $base = basename($path);
                 $problems[] = "{$label} is inside the web root ({$root}), so it may be downloadable over HTTP."
-                    . ' Move it to a folder outside the web root that only the PHP user can read (chmod 600) and update the path.';
+                    . " Move it to a folder outside the web root: mkdir -p {$dir} && mv {$path} {$dir}/ && chmod 600 {$dir}/{$base},"
+                    . " then set {$label} to {$dir}/{$base}.";
             }
         }
     }

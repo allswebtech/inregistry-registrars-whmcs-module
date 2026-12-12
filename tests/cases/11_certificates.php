@@ -147,3 +147,35 @@ test('certificates: a failed connection explains a certificate problem it finds'
     contains('Private Key does not belong to the Signed Certificate', $e->getMessage());
     assertNoKeyMaterial([$e->getMessage()]);
 });
+
+test('certificates: Save Changes names relative 1.x paths and says exactly how to move files out of the web root', function () {
+    fake();
+    WebRoots::$roots = ['/srv/www/whmcs'];
+    $valid = ['clid' => 'REGISTRAR1', 'pw' => 'secret12', 'local_cert' => Certs::path('cert'), 'local_pk' => Certs::path('key'), 'cafile' => '', 'identityprefix' => 'AB12'];
+    // 1.x's defaults were relative file names.
+    foreach (['local_cert' => ['csr-signed.pem', 'Signed Certificate'], 'local_pk' => ['username-key.pem', 'Private Key'], 'cafile' => ['ca.pem', 'Registry CA Certificate']] as $key => $case) {
+        $e = throws(function () use ($valid, $key, $case) {
+            inregistry_config_validate(array_merge($valid, [$key => $case[0]]));
+        }, \WHMCS\Exception\Module\InvalidConfiguration::class, $case[1] . ' path &quot;' . $case[0] . '&quot; is relative');
+        contains('absolute path', $e->getMessage());
+    }
+
+    // WHMCS in public_html/billing, files in public_html/billing/certs: the way out leaves both roots.
+    $home = Certs::dir() . '/home';
+    $docroot = $home . '/public_html';
+    $whmcs = $docroot . '/billing';
+    @mkdir($whmcs . '/certs', 0700, true);
+    copy(Certs::path('cert'), $whmcs . '/certs/cert.pem');
+    copy(Certs::path('key'), $whmcs . '/certs/key.pem');
+    WebRoots::$roots = [$whmcs, $docroot];
+    $real = realpath($home);
+    $e = throws(function () use ($valid, $whmcs) {
+        inregistry_config_validate(array_merge($valid, ['local_cert' => $whmcs . '/certs/cert.pem', 'local_pk' => $whmcs . '/certs/key.pem']));
+    }, \WHMCS\Exception\Module\InvalidConfiguration::class, 'Private Key is inside the web root');
+    $m = html_entity_decode($e->getMessage(), ENT_QUOTES);
+    contains("mkdir -p {$real}/epp-certs", $m);
+    contains("mv {$whmcs}/certs/key.pem {$real}/epp-certs/", $m);
+    contains("chmod 600 {$real}/epp-certs/key.pem", $m);
+    contains("set Private Key to {$real}/epp-certs/key.pem", $m);
+    contains("set Signed Certificate to {$real}/epp-certs/cert.pem", $m);
+});

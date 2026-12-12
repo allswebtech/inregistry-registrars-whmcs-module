@@ -87,6 +87,16 @@ function inregistry_config_validate($params)
     if ($value('pw') === '') {
         throw new \WHMCS\Exception\Module\InvalidConfiguration("Missing IN Registry EPP Password." . $where);
     }
+    // 1.x defaulted to bare file names; PHP resolves those against the running
+    // script's folder, which is not the same for the admin area and the cron.
+    foreach (['local_cert' => 'Signed Certificate', 'local_pk' => 'Private Key', 'cafile' => 'Registry CA Certificate'] as $key => $label) {
+        $path = $value($key);
+        if ($path !== '' && !preg_match('#^(/|[A-Za-z]:[\\\\/]|\\\\\\\\)#', $path)) {
+            throw new \WHMCS\Exception\Module\InvalidConfiguration(htmlspecialchars("{$label} path \"{$path}\" is relative. PHP reads a relative"
+                . ' path from the folder of the running script, which differs between the admin area and the cron: enter the absolute path,'
+                . ' for example /home/whmcs/epp-certs/' . basename($path) . '.', ENT_QUOTES, 'UTF-8'));
+        }
+    }
     if ($value('local_cert') === '' || !is_readable($value('local_cert'))) {
         throw new \WHMCS\Exception\Module\InvalidConfiguration("IN Registry Signed Certificate missing or not readable." . $where);
     }
