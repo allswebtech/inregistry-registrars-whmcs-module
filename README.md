@@ -447,6 +447,24 @@ certificate handling with real TLS handshakes against a test server on `127.0.0.
 tests never contact the registry). The
 same suite runs in GitHub Actions on PHP 7.4 to 8.4. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
+### OT&E live suite
+
+`php tests/ote/run.php` runs every module function once against the registry's OT&E system with two of
+your OT&E registrar accounts: settings check, registration, nameservers, lock, contacts, EPP code,
+private nameservers, renewal and a renewal whose answer is dropped, every row of the domain sync
+table, a transfer from A to B (wrong code, reject, approve), `transferredAway`, delete, cleanup. Every
+step checks the module's answer and the registry state. It needs PHP 7.4 or later with `openssl` and
+`dom`, from a git clone (the release archive leaves out `tests/`). It is never run in CI and refuses a
+production host, CA or certificate.
+
+Settings are environment variables: `NIXI_OTE_A_CLIENT_ID`, `NIXI_OTE_A_PASSWORD`, `NIXI_OTE_A_CERT`,
+`NIXI_OTE_A_KEY`, `NIXI_OTE_A_PASSPHRASE` (optional), the same five with `_B_`, and optionally
+`NIXI_OTE_HOST` (`epp.ote.nixiregistry.in`), `NIXI_OTE_PORT` (700), `NIXI_OTE_CA`, `NIXI_OTE_PREFIX`,
+`NIXI_OTE_NS` (three nameservers outside `.in`), `NIXI_OTE_GLUE_IPV4`, `NIXI_OTE_GLUE_IPV6`,
+`NIXI_OTE_EMAIL`, `NIXI_OTE_OUT` and `NIXI_OTE_ONLY` (groups: NS, LOCK, CONTACT, EPPCODE, GLUE, RENEW,
+SYNC, TRANSFER, DELETE). It writes `report.json` and a masked `transcript.txt` and exits 1 when a step
+fails.
+
 ## Security
 
 Please report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
