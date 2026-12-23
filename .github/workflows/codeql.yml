@@ -1,0 +1,32 @@
+name: CodeQL
+
+# CodeQL has no PHP analyser; it checks the GitHub Actions workflows themselves (injection,
+# permissions, untrusted input). The PHP code is checked by the lint and the tests in CI.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze workflows
+    # Code scanning is free for public repositories; a private one needs GitHub Advanced Security.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: actions
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:actions
